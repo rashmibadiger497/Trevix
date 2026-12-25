@@ -13,7 +13,10 @@ function Loading() {
 }
 
 function AppRouter() {
-  return <Suspense fallback={<Loading />}><Router base={import.meta.env.BASE_URL.replace(/\/$/, "")}><Switch>
+  return <Suspense fallback={<Loading />}><Router
+    base={import.meta.env.BASE_URL.replace(/\/$/, "")}
+    hrefs={href => href.replace(/\/{2,}/g, "/")}
+  ><Switch>
     <Route path="/" component={Landing} />
     <Route path="/overview" component={Home} />
     <Route path="/lab" component={Home} />
