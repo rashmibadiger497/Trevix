@@ -2,7 +2,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/NotFound";
 import { lazy, Suspense } from "react";
-import { Route, Switch } from "wouter";
+import { Route, Router, Switch } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
 const Landing = lazy(() => import("./pages/Landing"));
@@ -12,8 +12,8 @@ function Loading() {
   return <div className="min-h-screen bg-[#07111f] flex items-center justify-center text-slate-300"><div className="rounded-xl border border-slate-700/60 bg-slate-900/60 px-5 py-4 text-sm shadow-xl">Loading Trevix telemetry…</div></div>;
 }
 
-function Router() {
-  return <Suspense fallback={<Loading />}><Switch>
+function AppRouter() {
+  return <Suspense fallback={<Loading />}><Router base={import.meta.env.BASE_URL}><Switch>
     <Route path="/" component={Landing} />
     <Route path="/overview" component={Home} />
     <Route path="/lab" component={Home} />
@@ -26,7 +26,7 @@ function Router() {
     <Route path="/settings" component={Home} />
     <Route path="/404" component={NotFound} />
     <Route component={NotFound} />
-  </Switch></Suspense>;
+  </Switch></Router></Suspense>;
 }
 
 export default function App() {
@@ -34,7 +34,7 @@ export default function App() {
     <ThemeProvider defaultTheme="light">
       <TooltipProvider>
         <Toaster />
-        <Router />
+        <AppRouter />
       </TooltipProvider>
     </ThemeProvider>
   </ErrorBoundary>;
