@@ -5,6 +5,7 @@ import { aiInvestigations, issues, projects, spans, traces } from "../drizzle/sc
 import { evaluateAlertRules, getProjectBySlug, getIssue } from "./trevixData";
 import { invokeLLM } from "./_core/llm";
 import { hashProjectApiKey } from "./apiKey";
+import { otlpLogsSchema, otlpMetricsSchema, otlpTracesSchema } from "./otlpValidation";
 import { buildEndpointOptimization, getMemoryInvestigation, getMemoryProjectByApiKey, getMemoryTrace, investigateMemoryIssue, ingestMemoryOtlpTraces, listMemoryEndpointMetrics, listMemoryTraces } from "./memoryStore";
 
 const SENSITIVE = /authorization|cookie|x-api-key|api-key|token|password|secret|client-secret|database-url|connection-string/i;
@@ -36,13 +37,14 @@ function cachedTraceRead<T>(key: string, loader: () => Promise<T>, ttlMs = 750):
 export type OtlpInput = { resourceSpans?: Array<{ resource?: { attributes?: any[] }; scopeSpans?: Array<{ spans?: Array<any> }> }> };
 
 export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
+  const parsedPayload = otlpTracesSchema.parse(payload);
   const db = await getDb();
-  if (!db) return ingestMemoryOtlpTraces(apiKey, payload);
+  if (!db) return ingestMemoryOtlpTraces(apiKey, parsedPayload);
   const matches = await db.select().from(projects).where(eq(projects.apiKeyHash, hashProjectApiKey(apiKey))).limit(1);
   const project = matches[0];
   if (!project) throw new Error("Invalid project API key");
 
-  const inputSpans = (payload.resourceSpans ?? [])
+  const inputSpans = (parsedPayload.resourceSpans ?? [])
     .flatMap(resource => (resource.scopeSpans ?? []).flatMap(scope => scope.spans ?? []).map(span => ({ ...span, resource })))
     .filter(span => span.traceId && span.spanId);
   if (inputSpans.length === 0) return { accepted: true, traces: 0, spans: 0, detectedIssues: 0 };
@@ -133,23 +135,25 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
   return { accepted: true, traces: byTrace.size, spans: inputSpans.length, detectedIssues };
 }
 export async function ingestOtlpMetrics(apiKey: string, payload: any) {
+  const parsedPayload = otlpMetricsSchema.parse(payload);
   const project = await (async () => { const db = await getDb(); if (!db) return getMemoryProjectByApiKey(apiKey); return (await db.select().from(projects).where(eq(projects.apiKeyHash, hashProjectApiKey(apiKey))).limit(1))[0]; })();
   if (!project) throw new Error("Invalid project API key");
-  const metrics = (payload.resourceMetrics ?? []).flatMap((resource: any) => (resource.scopeMetrics ?? []).flatMap((scope: any) => scope.metrics ?? []));
+  const metrics = (parsedPayload.resourceMetrics ?? []).flatMap((resource: any) => (resource.scopeMetrics ?? []).flatMap((scope: any) => scope.metrics ?? []));
   const values = metrics.flatMap((metric: any) => [metric.gauge?.dataPoints?.at(-1)?.asDouble, metric.gauge?.dataPoints?.at(-1)?.asInt, metric.sum?.dataPoints?.at(-1)?.asDouble, metric.sum?.dataPoints?.at(-1)?.asInt]).map(Number).filter(Number.isFinite);
   return { accepted: true, metrics: metrics.length, numericValues: values.length, projectId: project.id };
 }
 
 export async function ingestOtlpLogs(apiKey: string, payload: any) {
+  const parsedPayload = otlpLogsSchema.parse(payload);
   const db = await getDb(); if (!db) {
     const project = getMemoryProjectByApiKey(apiKey);
     if (!project) throw new Error("Invalid project API key");
-    const logs = (payload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
+    const logs = (parsedPayload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
     return { accepted: true, logs: logs.length, projectId: project.id };
   }
   const project = (await db.select().from(projects).where(eq(projects.apiKeyHash, hashProjectApiKey(apiKey))).limit(1))[0];
   if (!project) throw new Error("Invalid project API key");
-  const logs = (payload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
+  const logs = (parsedPayload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
   return { accepted: true, logs: logs.length, projectId: project.id };
 }
 

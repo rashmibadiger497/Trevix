@@ -8,8 +8,9 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { closeDb } from "../db";
-import { ingestTelemetry, rotateProjectApiKey } from "../trevixData";
-import { ingestOtlpLogs, ingestOtlpMetrics, ingestOtlpTraces } from "../trevixAdvanced";
+import { getProjectByApiKey, ingestTelemetry, listIssues, rotateProjectApiKey } from "../trevixData";
+import { ingestOtlpLogs, ingestOtlpMetrics, ingestOtlpTraces, listEndpointMetrics, listTraces } from "../trevixAdvanced";
+import { createRateLimiter } from "./rateLimit";
 
 async function startServer() {
   const app = express();
@@ -19,7 +20,11 @@ async function startServer() {
   // making one request large enough to starve other users.
   app.use(express.json({ limit: process.env.JSON_BODY_LIMIT ?? "2mb" }));
   app.use(express.urlencoded({ limit: "512kb", extended: true }));
+  const telemetryLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
+  const otlpLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
+  const projectKeyLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 10 });
   app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
+  app.use("/api/telemetry/ingest", telemetryLimiter);
   app.post("/api/telemetry/ingest", async (req, res) => {
     try {
       const result = await ingestTelemetry(req.body);
@@ -28,6 +33,7 @@ async function startServer() {
       res.status(400).json({ accepted: false, error: error instanceof Error ? error.message : "Telemetry rejected" });
     }
   });
+  app.use("/api/projects/rotate-key", projectKeyLimiter);
   app.post("/api/projects/rotate-key", async (req, res) => {
     try {
       const apiKey = String(req.header("X-Trevix-Project-Key") ?? "");
@@ -38,6 +44,23 @@ async function startServer() {
       res.status(400).json({ accepted: false, error: error instanceof Error ? error.message : "API key rotation failed" });
     }
   });
+  app.get("/api/project/data", async (req, res) => {
+    try {
+      const apiKey = String(req.header("X-Trevix-Project-Key") ?? "");
+      if (!apiKey) return res.status(401).json({ accepted: false, error: "X-Trevix-Project-Key is required" });
+      const project = await getProjectByApiKey(apiKey);
+      if (!project) return res.status(401).json({ accepted: false, error: "Invalid project API key" });
+      const [issues, traces, endpointMetrics] = await Promise.all([
+        listIssues(project.slug),
+        listTraces(project.slug),
+        listEndpointMetrics(project.slug),
+      ]);
+      res.json({ project, issues, traces, endpointMetrics });
+    } catch (error) {
+      res.status(400).json({ accepted: false, error: error instanceof Error ? error.message : "Project data unavailable" });
+    }
+  });
+  app.use("/api/ingest/otlp/v1", otlpLimiter);
   app.post("/api/ingest/otlp/v1/traces", async (req, res) => {
     try {
       const apiKey = String(req.header("X-Trevix-Project-Key") ?? "");

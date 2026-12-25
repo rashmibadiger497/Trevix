@@ -107,6 +107,14 @@ export async function getProjectBySlug(slug: string) {
   return value;
 }
 
+export async function getProjectByApiKey(apiKey: string) {
+  const db = await getDb();
+  if (!db) return getMemoryProjectByApiKey(apiKey);
+  const apiKeyHash = hashProjectApiKey(apiKey);
+  const project = (await db.select().from(projects).where(eq(projects.apiKeyHash, apiKeyHash)).limit(1))[0];
+  return project && project.apiKeyRevokedAt === null ? project : undefined;
+}
+
 export async function getOverview(slug: string) {
   return cachedRead(`overview:${slug}`, async () => {
     const db = await getDb();
