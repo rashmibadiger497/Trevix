@@ -3,6 +3,7 @@ import { nanoid } from "nanoid";
 import { getDb } from "./db";
 import { notifyOwner } from "./_core/notification";
 import { alertDeliveries, alertRules, issues, projects, recommendations, telemetrySnapshots, verificationRuns } from "../drizzle/schema";
+import { createMemoryProject, evaluateMemoryAlertRules, getMemoryIssue, getMemoryOverview, getMemoryProjectBySlug, ingestMemoryTelemetry, memoryStore, runMemoryVerification, setMemoryIssueStatus, setMemoryRecommendationStatus } from "./memoryStore";
 
 const seedProjects = [
   { name: "Atlas API", slug: "atlas-api", framework: "Node.js · Fastify", environment: "production", requestCount: 14200000, status: "healthy" as const, apiKeyPrefix: "tvx_prod_atlas" },
@@ -75,7 +76,7 @@ export async function ensureTrevixSeeded() {
 
 async function listProjectsFromDb() {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) return memoryStore.projects;
   await ensureTrevixSeeded();
   return db.select().from(projects).orderBy(desc(projects.updatedAt));
 }
@@ -90,7 +91,7 @@ export async function listProjects() {
 
 async function getProjectFromDb(slug: string) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return getMemoryProjectBySlug(slug);
   await ensureTrevixSeeded();
   const rows = await db.select().from(projects).where(eq(projects.slug, slug)).limit(1);
   return rows[0];
@@ -108,7 +109,7 @@ export async function getProjectBySlug(slug: string) {
 export async function getOverview(slug: string) {
   return cachedRead(`overview:${slug}`, async () => {
     const db = await getDb();
-    if (!db) return null;
+    if (!db) return getMemoryOverview(slug);
     const project = await getProjectBySlug(slug);
     if (!project) return null;
     const snapshots = await db.select().from(telemetrySnapshots).where(eq(telemetrySnapshots.projectId, project.id)).orderBy(desc(telemetrySnapshots.capturedAt)).limit(1);
@@ -120,7 +121,7 @@ export async function getOverview(slug: string) {
 export async function listIssues(slug: string) {
   return cachedRead(`issues:${slug}`, async () => {
     const db = await getDb();
-    if (!db) return [];
+    if (!db) return memoryStore.issues.filter(issue => issue.projectId === getMemoryProjectBySlug(slug)?.id);
     const project = await getProjectBySlug(slug);
     if (!project) return [];
     return db.select().from(issues).where(eq(issues.projectId, project.id)).orderBy(desc(issues.createdAt));
@@ -129,14 +130,14 @@ export async function listIssues(slug: string) {
 
 export async function getIssue(id: string) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return getMemoryIssue(id);
   const rows = await db.select().from(issues).where(eq(issues.id, id)).limit(1);
   return rows[0];
 }
 
 export async function setIssueStatus(id: string, status: "open" | "investigating" | "investigated" | "resolved" | "ignored") {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return setMemoryIssueStatus(id, status);
   await db.update(issues).set({ status }).where(eq(issues.id, id));
   clearReadCache();
   return getIssue(id);
@@ -145,7 +146,7 @@ export async function setIssueStatus(id: string, status: "open" | "investigating
 export async function listRecommendations(slug: string) {
   return cachedRead(`recommendations:${slug}`, async () => {
     const db = await getDb();
-    if (!db) return [];
+    if (!db) return memoryStore.recommendations.filter(item => item.projectId === getMemoryProjectBySlug(slug)?.id);
     const project = await getProjectBySlug(slug);
     if (!project) return [];
     return db.select().from(recommendations).where(eq(recommendations.projectId, project.id)).orderBy(desc(recommendations.createdAt));
@@ -154,7 +155,7 @@ export async function listRecommendations(slug: string) {
 
 export async function setRecommendationStatus(id: string, status: "recommended" | "applied" | "ignored" | "needs investigation") {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return setMemoryRecommendationStatus(id, status);
   await db.update(recommendations).set({ status }).where(eq(recommendations.id, id));
   clearReadCache();
   const rows = await db.select().from(recommendations).where(eq(recommendations.id, id)).limit(1);
@@ -164,7 +165,7 @@ export async function setRecommendationStatus(id: string, status: "recommended" 
 export async function listVerificationRuns(slug: string) {
   return cachedRead(`verification:${slug}`, async () => {
     const db = await getDb();
-    if (!db) return [];
+    if (!db) return memoryStore.verificationRuns.filter(item => item.projectId === getMemoryProjectBySlug(slug)?.id);
     const project = await getProjectBySlug(slug);
     if (!project) return [];
     return db.select().from(verificationRuns).where(eq(verificationRuns.projectId, project.id)).orderBy(desc(verificationRuns.createdAt));
@@ -173,7 +174,7 @@ export async function listVerificationRuns(slug: string) {
 
 export async function runVerification(slug: string, endpoint: string) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return runMemoryVerification(slug, endpoint);
   const project = await getProjectBySlug(slug);
   if (!project) return undefined;
   const baselineP95 = endpoint.includes("catalog") ? 742 : 1840;
@@ -187,7 +188,7 @@ export async function runVerification(slug: string, endpoint: string) {
 
 export async function createProject(input: { name: string; framework: string; environment: string }) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return createMemoryProject(input);
   const slug = `${input.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${nanoid(4).toLowerCase()}`;
   const [created] = await db.insert(projects).values({ ...input, slug, requestCount: 0, status: "healthy", apiKeyPrefix: `tvx_${input.environment}_${slug.slice(0, 10)}` }).$returningId();
   if (!created?.id) return undefined;
@@ -198,7 +199,9 @@ export async function createProject(input: { name: string; framework: string; en
 
 export async function ingestTelemetry(input: { apiKeyPrefix: string; environment?: string; requests: number; rps: number; p95: number; p99?: number; errorRateBps?: number; cpu?: number; memory?: number }) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not available");
+  if (!db) {
+    return ingestMemoryTelemetry(input);
+  }
   const matches = await db.select().from(projects).where(eq(projects.apiKeyPrefix, input.apiKeyPrefix)).limit(1);
   const project = matches[0];
   if (!project) throw new Error("Invalid project API key");
@@ -227,7 +230,7 @@ async function ensureAlertRules(projectId: number) {
 
 export async function listAlertRules(slug: string) {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) return memoryStore.alertRules.filter(rule => rule.projectId === getMemoryProjectBySlug(slug)?.id);
   const project = await getProjectBySlug(slug);
   if (!project) return [];
   await ensureAlertRules(project.id);
@@ -236,7 +239,17 @@ export async function listAlertRules(slug: string) {
 
 export async function updateAlertRule(input: { id: string; threshold?: number; windowMinutes?: number; severity?: "critical" | "high" | "medium" | "low"; enabled?: boolean; notifyChannels?: string }) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) {
+    const rule = memoryStore.alertRules.find(item => item.id === input.id);
+    if (!rule) return undefined;
+    if (input.threshold !== undefined) rule.threshold = input.threshold;
+    if (input.windowMinutes !== undefined) rule.windowMinutes = input.windowMinutes;
+    if (input.severity !== undefined) rule.severity = input.severity;
+    if (input.enabled !== undefined) rule.enabled = input.enabled ? 1 : 0;
+    if (input.notifyChannels !== undefined) rule.notifyChannels = input.notifyChannels;
+    rule.updatedAt = new Date();
+    return rule;
+  }
   await db.update(alertRules).set({
     ...(input.threshold === undefined ? {} : { threshold: input.threshold }),
     ...(input.windowMinutes === undefined ? {} : { windowMinutes: input.windowMinutes }),
@@ -253,7 +266,7 @@ export type AlertSignal = { durationMs?: number; nPlusOneCount?: number; errorRa
 
 export async function evaluateAlertRules(projectId: number, signal: AlertSignal) {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) return evaluateMemoryAlertRules(projectId, signal);
   const rules = await db.select().from(alertRules).where(eq(alertRules.projectId, projectId));
   const now = new Date();
   const triggered: Array<{ ruleId: string; name: string; channelStatuses: Array<{ channel: string; status: string }> }> = [];
@@ -290,7 +303,7 @@ export async function evaluateAlertRules(projectId: number, signal: AlertSignal)
 
 export async function listAlertDeliveries(projectSlug: string) {
   const db = await getDb();
-  if (!db) return [];
+  if (!db) return memoryStore.alertDeliveries.filter(item => item.projectId === getMemoryProjectBySlug(projectSlug)?.id);
   const project = await getProjectBySlug(projectSlug);
   if (!project) return [];
   return db.select().from(alertDeliveries).where(eq(alertDeliveries.projectId, project.id)).orderBy(desc(alertDeliveries.createdAt)).limit(100);

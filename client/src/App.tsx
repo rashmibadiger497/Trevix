@@ -16,6 +16,7 @@ function Router() {
   return <Suspense fallback={<Loading />}><Switch>
     <Route path="/" component={Landing} />
     <Route path="/overview" component={Home} />
+    <Route path="/lab" component={Home} />
     <Route path="/telemetry" component={Home} />
     <Route path="/issues" component={Home} />
     <Route path="/traces" component={Home} />

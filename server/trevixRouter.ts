@@ -2,7 +2,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { publicProcedure, router } from "./_core/trpc";
 import { createProject, ensureTrevixSeeded, getIssue, getOverview, ingestTelemetry, listAlertDeliveries, listAlertRules, listIssues, listProjects, listRecommendations, listVerificationRuns, runVerification, setIssueStatus, setRecommendationStatus, updateAlertRule } from "./trevixData";
-import { getInvestigation, getTrace, ingestOtlpTraces, investigateIssue, listTraces } from "./trevixAdvanced";
+import { getInvestigation, getTrace, ingestOtlpTraces, investigateIssue, listEndpointMetrics, listTraces } from "./trevixAdvanced";
 
 const projectInput = z.object({ projectSlug: z.string().default("atlas-api") });
 
@@ -29,6 +29,9 @@ export const trevixRouter = router({
   traces: router({
     list: publicProcedure.input(projectInput).query(({ input }) => listTraces(input.projectSlug)),
     get: publicProcedure.input(z.object({ traceId: z.string() })).query(({ input }) => getTrace(input.traceId)),
+  }),
+  endpointMetrics: router({
+    list: publicProcedure.input(projectInput).query(({ input }) => listEndpointMetrics(input.projectSlug)),
   }),
   investigation: router({
     get: publicProcedure.input(z.object({ issueId: z.string() })).query(({ input }) => getInvestigation(input.issueId)),

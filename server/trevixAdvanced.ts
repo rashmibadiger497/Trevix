@@ -1,9 +1,10 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { getDb } from "./db";
 import { aiInvestigations, issues, projects, spans, traces } from "../drizzle/schema";
 import { evaluateAlertRules, getProjectBySlug, getIssue } from "./trevixData";
 import { invokeLLM } from "./_core/llm";
+import { buildEndpointOptimization, getMemoryInvestigation, getMemoryProjectByApiKey, getMemoryTrace, investigateMemoryIssue, ingestMemoryOtlpTraces, listMemoryEndpointMetrics, listMemoryTraces } from "./memoryStore";
 
 const SENSITIVE = /authorization|cookie|x-api-key|api-key|token|password|secret|client-secret|database-url|connection-string/i;
 const maskValue = (key: string, value: unknown) => SENSITIVE.test(key) ? "[REDACTED]" : typeof value === "string" ? value.replace(/Bearer\s+[^\s]+/gi, "Bearer [REDACTED]").replace(/(https?:\/\/[^?]+)\?[^\s]+/gi, "$1?[REDACTED]") : value;
@@ -29,7 +30,7 @@ export type OtlpInput = { resourceSpans?: Array<{ resource?: { attributes?: any[
 
 export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
   const db = await getDb();
-  if (!db) throw new Error("Database is not available");
+  if (!db) return ingestMemoryOtlpTraces(apiKey, payload);
   const matches = await db.select().from(projects).where(eq(projects.apiKeyPrefix, apiKey)).limit(1);
   const project = matches[0];
   if (!project) throw new Error("Invalid project API key");
@@ -103,7 +104,7 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
   return { accepted: true, traces: byTrace.size, spans: inputSpans.length, detectedIssues };
 }
 export async function ingestOtlpMetrics(apiKey: string, payload: any) {
-  const project = await (async () => { const db = await getDb(); if (!db) return undefined; return (await db.select().from(projects).where(eq(projects.apiKeyPrefix, apiKey)).limit(1))[0]; })();
+  const project = await (async () => { const db = await getDb(); if (!db) return getMemoryProjectByApiKey(apiKey); return (await db.select().from(projects).where(eq(projects.apiKeyPrefix, apiKey)).limit(1))[0]; })();
   if (!project) throw new Error("Invalid project API key");
   const metrics = (payload.resourceMetrics ?? []).flatMap((resource: any) => (resource.scopeMetrics ?? []).flatMap((scope: any) => scope.metrics ?? []));
   const values = metrics.flatMap((metric: any) => [metric.gauge?.dataPoints?.at(-1)?.asDouble, metric.gauge?.dataPoints?.at(-1)?.asInt, metric.sum?.dataPoints?.at(-1)?.asDouble, metric.sum?.dataPoints?.at(-1)?.asInt]).map(Number).filter(Number.isFinite);
@@ -111,7 +112,12 @@ export async function ingestOtlpMetrics(apiKey: string, payload: any) {
 }
 
 export async function ingestOtlpLogs(apiKey: string, payload: any) {
-  const db = await getDb(); if (!db) throw new Error("Database is not available");
+  const db = await getDb(); if (!db) {
+    const project = getMemoryProjectByApiKey(apiKey);
+    if (!project) throw new Error("Invalid project API key");
+    const logs = (payload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
+    return { accepted: true, logs: logs.length, projectId: project.id };
+  }
   const project = (await db.select().from(projects).where(eq(projects.apiKeyPrefix, apiKey)).limit(1))[0];
   if (!project) throw new Error("Invalid project API key");
   const logs = (payload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
@@ -120,14 +126,14 @@ export async function ingestOtlpLogs(apiKey: string, payload: any) {
 
 export async function listTraces(slug: string) {
   return cachedTraceRead(`list:${slug}`, async () => {
-    const db = await getDb(); if (!db) return [];
+    const db = await getDb(); if (!db) return listMemoryTraces(slug);
     const project = await getProjectBySlug(slug); if (!project) return [];
     return db.select().from(traces).where(eq(traces.projectId, project.id)).orderBy(desc(traces.capturedAt)).limit(100);
   });
 }
 export async function getTrace(traceId: string) {
   return cachedTraceRead(`detail:${traceId}`, async () => {
-    const db = await getDb(); if (!db) return null;
+    const db = await getDb(); if (!db) return getMemoryTrace(traceId);
     const trace = (await db.select().from(traces).where(eq(traces.id, traceId)).limit(1))[0];
     if (!trace) return null;
     const traceSpans = await db.select().from(spans).where(eq(spans.traceId, traceId)).orderBy(spans.startOffsetMs);
@@ -135,12 +141,79 @@ export async function getTrace(traceId: string) {
   });
 }
 
+function percentile(values: number[], percentileValue: number) {
+  if (values.length === 0) return 0;
+  const ordered = [...values].sort((a, b) => a - b);
+  return ordered[Math.min(ordered.length - 1, Math.max(0, Math.ceil(ordered.length * percentileValue) - 1))];
+}
+
+export async function listEndpointMetrics(slug: string) {
+  const db = await getDb();
+  if (!db) return listMemoryEndpointMetrics(slug);
+  const project = await getProjectBySlug(slug);
+  if (!project) return [];
+  const projectTraces = await db.select().from(traces).where(eq(traces.projectId, project.id)).orderBy(desc(traces.capturedAt)).limit(500);
+  if (projectTraces.length === 0) return [];
+  const traceIds = projectTraces.map(trace => trace.id);
+  const projectSpans = await db.select().from(spans).where(inArray(spans.traceId, traceIds));
+  const spansByTrace = new Map<string, Array<{ kind: string }>>();
+  for (const span of projectSpans) {
+    spansByTrace.set(span.traceId, [...(spansByTrace.get(span.traceId) ?? []), span]);
+  }
+  const grouped = new Map<string, Array<{ durationMs: number; statusCode: number; databaseSpans: number; externalSpans: number }>>();
+  for (const trace of projectTraces) {
+    const traceSpans = spansByTrace.get(trace.id) ?? [];
+    const row = {
+      durationMs: trace.durationMs,
+      statusCode: trace.statusCode,
+      databaseSpans: traceSpans.filter(span => span.kind === "database").length,
+      externalSpans: traceSpans.filter(span => span.kind === "external").length,
+    };
+    grouped.set(trace.endpoint, [...(grouped.get(trace.endpoint) ?? []), row]);
+  }
+  return [...grouped.entries()].map(([endpoint, rows]) => {
+    const durations = rows.map(row => row.durationMs);
+    const statusCodes = rows.map(row => row.statusCode);
+    const databaseSpanCount = rows.reduce((sum, row) => sum + row.databaseSpans, 0);
+    const externalSpanCount = rows.reduce((sum, row) => sum + row.externalSpans, 0);
+    const slowTraceCount = rows.filter(row => row.durationMs > 500).length;
+    const nPlusOneTraceCount = rows.filter(row => row.databaseSpans >= 10).length;
+    const errorRateBps = Math.round(statusCodes.filter(status => status >= 500).length / statusCodes.length * 10_000);
+    const bottleneck = nPlusOneTraceCount > 0 ? "N+1 query" : errorRateBps / 100 > 2 ? "Error spike" : percentile(durations, .95) > 500 ? "Slow endpoint" : "Healthy";
+    const method = endpoint.split(" ")[0] || "GET";
+    const route = endpoint.slice(method.length).trim() || endpoint;
+    const metric = {
+      projectId: project.id,
+      endpoint,
+      method,
+      route,
+      sampleCount: rows.length,
+      averageDurationMs: Math.round(durations.reduce((sum, value) => sum + value, 0) / rows.length),
+      p50DurationMs: percentile(durations, .50),
+      p95DurationMs: percentile(durations, .95),
+      p99DurationMs: percentile(durations, .99),
+      errorRateBps,
+      databaseSpanCount,
+      externalSpanCount,
+      slowTraceCount,
+      nPlusOneTraceCount,
+      bottleneck,
+      confidence: bottleneck === "N+1 query" ? 94 : bottleneck === "Error spike" ? 90 : bottleneck === "Slow endpoint" ? 91 : 0,
+      lastSeen: projectTraces.find(trace => trace.endpoint === endpoint)?.capturedAt ?? new Date(),
+      durations,
+      statusCodes,
+    } as const;
+    return { ...metric, optimization: buildEndpointOptimization(metric) };
+  }).sort((a, b) => b.p95DurationMs - a.p95DurationMs);
+}
+
 const reportSchema = { name: "trevix_investigation", strict: true, schema: { type: "object", additionalProperties: false, properties: { likely_root_cause: { type: "string" }, confidence: { type: "integer" }, reasoning: { type: "string" }, evidence_used: { type: "array", items: { type: "string" } }, alternative_hypotheses: { type: "array", items: { type: "string" } }, recommended_actions: { type: "array", items: { type: "string" } }, additional_data_needed: { type: "array", items: { type: "string" } }, limitations: { type: "array", items: { type: "string" } } }, required: ["likely_root_cause", "confidence", "reasoning", "evidence_used", "alternative_hypotheses", "recommended_actions", "additional_data_needed", "limitations"] } };
 const safeJson = (value: unknown) => JSON.stringify(value ?? []);
 
 export async function investigateIssue(issueId: string) {
-  const db = await getDb(); if (!db) throw new Error("Database is not available");
+  const db = await getDb();
   const issue = await getIssue(issueId); if (!issue) throw new Error("Issue not found");
+  if (!db) return investigateMemoryIssue(issueId);
   const evidence = await db.select().from(traces).where(eq(traces.projectId, issue.projectId)).orderBy(desc(traces.capturedAt)).limit(12);
   const system = "You are Trevix, an evidence-constrained API performance investigator. Use only the supplied evidence. Do not invent facts. Return valid JSON only.";
   const prompt = JSON.stringify({ issue: { type: issue.type, title: issue.title, endpoint: issue.endpoint, summary: issue.summary, rootCause: issue.rootCause, confidence: issue.confidence }, relatedTraces: evidence.map(item => ({ id: item.id, durationMs: item.durationMs, endpoint: item.endpoint, spanCount: item.spanCount, statusCode: item.statusCode })) });
@@ -159,7 +232,7 @@ export async function investigateIssue(issueId: string) {
 }
 
 export async function getInvestigation(issueId: string) {
-  const db = await getDb(); if (!db) return null;
+  const db = await getDb(); if (!db) return getMemoryInvestigation(issueId);
   const row = (await db.select().from(aiInvestigations).where(eq(aiInvestigations.issueId, issueId)).orderBy(desc(aiInvestigations.createdAt)).limit(1))[0];
   if (!row) return null;
   return { ...row, evidenceUsed: JSON.parse(row.evidenceUsedJson), alternativeHypotheses: JSON.parse(row.alternativeHypothesesJson), recommendedActions: JSON.parse(row.recommendedActionsJson), additionalDataNeeded: JSON.parse(row.additionalDataNeededJson), limitations: JSON.parse(row.limitationsJson) };

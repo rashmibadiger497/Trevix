@@ -1,4 +1,4 @@
-import { index, int, mysqlEnum, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
+import { foreignKey, index, int, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
 
 export const users = mysqlTable("users", {
   id: int("id").autoincrement().primaryKey(),
@@ -25,6 +25,7 @@ export const projects = mysqlTable("projects", {
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 }, (table) => ({
   projectUpdatedAt: index("projects_project_updated_at_idx").on(table.updatedAt),
+  apiKeyPrefixUnique: uniqueIndex("projects_api_key_prefix_unique").on(table.apiKeyPrefix),
 }));
 
 export const telemetrySnapshots = mysqlTable("telemetrySnapshots", {
@@ -46,6 +47,11 @@ export const telemetrySnapshots = mysqlTable("telemetrySnapshots", {
   capturedAt: timestamp("capturedAt").defaultNow().notNull(),
 }, (table) => ({
   projectCapturedAt: index("telemetry_snapshots_project_captured_idx").on(table.projectId, table.capturedAt),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "telemetry_snapshots_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const issues = mysqlTable("issues", {
@@ -68,6 +74,12 @@ export const issues = mysqlTable("issues", {
 }, (table) => ({
   projectCreatedAt: index("issues_project_created_idx").on(table.projectId, table.createdAt),
   projectEndpointCreated: index("issues_project_endpoint_created_idx").on(table.projectId, table.endpoint, table.createdAt),
+  projectTypeEndpointCreated: index("issues_project_type_endpoint_created_idx").on(table.projectId, table.type, table.endpoint, table.createdAt),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "issues_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const recommendations = mysqlTable("recommendations", {
@@ -86,6 +98,16 @@ export const recommendations = mysqlTable("recommendations", {
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 }, (table) => ({
   projectCreatedAt: index("recommendations_project_created_idx").on(table.projectId, table.createdAt),
+  issueForeignKey: foreignKey({
+    columns: [table.issueId],
+    foreignColumns: [issues.id],
+    name: "recommendations_issue_fk",
+  }).onDelete("cascade"),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "recommendations_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const verificationRuns = mysqlTable("verificationRuns", {
@@ -94,13 +116,29 @@ export const verificationRuns = mysqlTable("verificationRuns", {
   endpoint: varchar("endpoint", { length: 180 }).notNull(),
   createdLabel: varchar("createdLabel", { length: 80 }).notNull(),
   status: mysqlEnum("status", ["Improved", "Unchanged", "Regression"]).notNull(),
+  baselineP50: int("baselineP50").notNull().default(0),
   baselineP95: int("baselineP95").notNull(),
+  baselineP99: int("baselineP99").notNull().default(0),
+  afterP50: int("afterP50").notNull().default(0),
   afterP95: int("afterP95").notNull(),
+  afterP99: int("afterP99").notNull().default(0),
+  baselineErrorRateBps: int("baselineErrorRateBps").notNull().default(0),
+  afterErrorRateBps: int("afterErrorRateBps").notNull().default(0),
+  baselineRps: int("baselineRps").notNull().default(0),
+  afterRps: int("afterRps").notNull().default(0),
+  baselineSamples: int("baselineSamples").notNull().default(0),
+  afterSamples: int("afterSamples").notNull().default(0),
   delta: varchar("delta", { length: 40 }).notNull(),
   script: varchar("script", { length: 120 }).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
 }, (table) => ({
   projectCreatedAt: index("verification_project_created_idx").on(table.projectId, table.createdAt),
+  projectEndpointCreated: index("verification_project_endpoint_created_idx").on(table.projectId, table.endpoint, table.createdAt),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "verification_runs_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const traces = mysqlTable("traces", {
@@ -116,6 +154,12 @@ export const traces = mysqlTable("traces", {
   capturedAt: timestamp("capturedAt").defaultNow().notNull(),
 }, (table) => ({
   projectCapturedAt: index("traces_project_captured_idx").on(table.projectId, table.capturedAt),
+  projectEndpointCaptured: index("traces_project_endpoint_captured_idx").on(table.projectId, table.endpoint, table.capturedAt),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "traces_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const spans = mysqlTable("spans", {
@@ -134,6 +178,17 @@ export const spans = mysqlTable("spans", {
 }, (table) => ({
   traceStartOffset: index("spans_trace_start_idx").on(table.traceId, table.startOffsetMs),
   projectCapturedAt: index("spans_project_captured_idx").on(table.projectId, table.capturedAt),
+  projectTraceKindCaptured: index("spans_project_trace_kind_captured_idx").on(table.projectId, table.traceId, table.kind, table.capturedAt),
+  traceForeignKey: foreignKey({
+    columns: [table.traceId],
+    foreignColumns: [traces.id],
+    name: "spans_trace_fk",
+  }).onDelete("cascade"),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "spans_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const aiInvestigations = mysqlTable("aiInvestigations", {
@@ -152,6 +207,17 @@ export const aiInvestigations = mysqlTable("aiInvestigations", {
   createdAt: timestamp("createdAt").defaultNow().notNull(),
 }, (table) => ({
   issueCreatedAt: index("ai_investigations_issue_created_idx").on(table.issueId, table.createdAt),
+  projectIssueCreated: index("ai_investigations_project_issue_created_idx").on(table.projectId, table.issueId, table.createdAt),
+  issueForeignKey: foreignKey({
+    columns: [table.issueId],
+    foreignColumns: [issues.id],
+    name: "ai_investigations_issue_fk",
+  }).onDelete("cascade"),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "ai_investigations_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const alertRules = mysqlTable("alertRules", {
@@ -169,6 +235,12 @@ export const alertRules = mysqlTable("alertRules", {
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 }, (table) => ({
   projectUpdatedAt: index("alert_rules_project_updated_idx").on(table.projectId, table.updatedAt),
+  projectTypeEnabled: index("alert_rules_project_type_enabled_idx").on(table.projectId, table.ruleType, table.enabled),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "alert_rules_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export const alertDeliveries = mysqlTable("alertDeliveries", {
@@ -184,6 +256,17 @@ export const alertDeliveries = mysqlTable("alertDeliveries", {
 }, (table) => ({
   projectCreatedAt: index("alert_deliveries_project_created_idx").on(table.projectId, table.createdAt),
   queuedByChannel: index("alert_deliveries_status_channel_idx").on(table.status, table.channel, table.createdAt),
+  projectRuleCreated: index("alert_deliveries_project_rule_created_idx").on(table.projectId, table.alertRuleId, table.createdAt),
+  ruleForeignKey: foreignKey({
+    columns: [table.alertRuleId],
+    foreignColumns: [alertRules.id],
+    name: "alert_deliveries_rule_fk",
+  }).onDelete("cascade"),
+  projectForeignKey: foreignKey({
+    columns: [table.projectId],
+    foreignColumns: [projects.id],
+    name: "alert_deliveries_project_fk",
+  }).onDelete("cascade"),
 }));
 
 export type User = typeof users.$inferSelect;
