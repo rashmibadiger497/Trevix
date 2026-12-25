@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm test
+      - name: Test coverage
+        run: pnpm test:coverage
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trevix-coverage
+          path: coverage/
+          if-no-files-found: warn
+      - run: pnpm build
+      - name: Live telemetry integration
+        if: ${{ secrets.TREVIX_BASE_URL != '' }}
+        env:
+          TREVIX_BASE_URL: ${{ secrets.TREVIX_BASE_URL }}
+          TREVIX_PROJECT_KEY: ${{ secrets.TREVIX_PROJECT_KEY }}
+        run: pnpm test:telemetry
