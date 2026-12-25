@@ -8,7 +8,7 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { closeDb } from "../db";
-import { ingestTelemetry } from "../trevixData";
+import { ingestTelemetry, rotateProjectApiKey } from "../trevixData";
 import { ingestOtlpLogs, ingestOtlpMetrics, ingestOtlpTraces } from "../trevixAdvanced";
 
 async function startServer() {
@@ -26,6 +26,16 @@ async function startServer() {
       res.status(202).json(result);
     } catch (error) {
       res.status(400).json({ accepted: false, error: error instanceof Error ? error.message : "Telemetry rejected" });
+    }
+  });
+  app.post("/api/projects/rotate-key", async (req, res) => {
+    try {
+      const apiKey = String(req.header("X-Trevix-Project-Key") ?? "");
+      if (!apiKey) return res.status(401).json({ accepted: false, error: "X-Trevix-Project-Key is required" });
+      const result = await rotateProjectApiKey(apiKey);
+      res.status(201).json({ accepted: true, projectId: result.project.id, apiKey: result.apiKey, apiKeyVersion: result.project.apiKeyVersion });
+    } catch (error) {
+      res.status(400).json({ accepted: false, error: error instanceof Error ? error.message : "API key rotation failed" });
     }
   });
   app.post("/api/ingest/otlp/v1/traces", async (req, res) => {

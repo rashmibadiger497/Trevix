@@ -21,11 +21,16 @@ export const projects = mysqlTable("projects", {
   requestCount: int("requestCount").notNull().default(0),
   status: mysqlEnum("status", ["healthy", "attention"]).notNull().default("healthy"),
   apiKeyPrefix: varchar("apiKeyPrefix", { length: 32 }).notNull(),
+  apiKeyHash: varchar("apiKeyHash", { length: 64 }).notNull(),
+  apiKeyVersion: int("apiKeyVersion").notNull().default(1),
+  apiKeyLastRotatedAt: timestamp("apiKeyLastRotatedAt").defaultNow().notNull(),
+  apiKeyRevokedAt: timestamp("apiKeyRevokedAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 }, (table) => ({
   projectUpdatedAt: index("projects_project_updated_at_idx").on(table.updatedAt),
   apiKeyPrefixUnique: uniqueIndex("projects_api_key_prefix_unique").on(table.apiKeyPrefix),
+  apiKeyHashUnique: uniqueIndex("projects_api_key_hash_unique").on(table.apiKeyHash),
 }));
 
 export const telemetrySnapshots = mysqlTable("telemetrySnapshots", {

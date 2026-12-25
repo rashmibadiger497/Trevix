@@ -4,7 +4,8 @@ import { resourceFromAttributes } from "@opentelemetry/resources";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 
-const projectKey = process.env.TREVIX_PROJECT_KEY ?? "tvx_prod_atlas";
+const projectKey = process.env.TREVIX_PROJECT_KEY;
+if (!projectKey) throw new Error("TREVIX_PROJECT_KEY is required");
 const exporterEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "http://127.0.0.1:3000/api/ingest/otlp/v1/traces";
 
 const sdk = new NodeSDK({

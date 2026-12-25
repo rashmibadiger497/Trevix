@@ -1,4 +1,5 @@
 import { nanoid } from "nanoid";
+import { createProjectApiKey, hashProjectApiKey } from "./apiKey";
 
 type ProjectStatus = "healthy" | "attention";
 type IssueStatus = "open" | "investigating" | "investigated" | "resolved" | "ignored";
@@ -13,6 +14,10 @@ export type MemoryProject = {
   requestCount: number;
   status: ProjectStatus;
   apiKeyPrefix: string;
+  apiKeyHash: string;
+  apiKeyVersion: number;
+  apiKeyLastRotatedAt: Date;
+  apiKeyRevokedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -139,9 +144,9 @@ const now = () => new Date();
 
 export const memoryStore = {
   projects: [
-    { id: 1, name: "Atlas API", slug: "atlas-api", framework: "Node.js · Fastify", environment: "production", requestCount: 14_200_000, status: "healthy", apiKeyPrefix: "tvx_prod_atlas", createdAt: now(), updatedAt: now() },
-    { id: 2, name: "Mercury Checkout", slug: "mercury-checkout", framework: "Django · REST", environment: "production", requestCount: 8_700_000, status: "attention", apiKeyPrefix: "tvx_prod_mercury", createdAt: now(), updatedAt: now() },
-    { id: 3, name: "Northstar Web", slug: "northstar-web", framework: "Go · chi", environment: "staging", requestCount: 5_100_000, status: "healthy", apiKeyPrefix: "tvx_stg_northstar", createdAt: now(), updatedAt: now() },
+    { id: 1, name: "Atlas API", slug: "atlas-api", framework: "Node.js · Fastify", environment: "production", requestCount: 14_200_000, status: "healthy", apiKeyPrefix: "tvx_prod_atlas", apiKeyHash: hashProjectApiKey("tvx_prod_atlas"), apiKeyVersion: 1, apiKeyLastRotatedAt: now(), apiKeyRevokedAt: null, createdAt: now(), updatedAt: now() },
+    { id: 2, name: "Mercury Checkout", slug: "mercury-checkout", framework: "Django · REST", environment: "production", requestCount: 8_700_000, status: "attention", apiKeyPrefix: "tvx_prod_mercury", apiKeyHash: hashProjectApiKey("tvx_prod_mercury"), apiKeyVersion: 1, apiKeyLastRotatedAt: now(), apiKeyRevokedAt: null, createdAt: now(), updatedAt: now() },
+    { id: 3, name: "Northstar Web", slug: "northstar-web", framework: "Go · chi", environment: "staging", requestCount: 5_100_000, status: "healthy", apiKeyPrefix: "tvx_stg_northstar", apiKeyHash: hashProjectApiKey("tvx_stg_northstar"), apiKeyVersion: 1, apiKeyLastRotatedAt: now(), apiKeyRevokedAt: null, createdAt: now(), updatedAt: now() },
   ] as MemoryProject[],
   snapshots: [
     { id: 1, projectId: 1, environment: "production", requests: 14_200_000, rps: 588, averageLatency: 238, p50: 127, p95: 462, p99: 706, errorRateBps: 42, successRateBps: 9958, databaseTime: 982, externalTime: 246, cpu: 42, memory: 61, capturedAt: now() },
@@ -304,7 +309,8 @@ function updateEndpointMetric(projectId: number, endpoint: string, durationMs: n
 }
 
 function projectByKey(apiKey: string) {
-  return memoryStore.projects.find(project => project.apiKeyPrefix === apiKey);
+  const apiKeyHash = hashProjectApiKey(apiKey);
+  return memoryStore.projects.find(project => project.apiKeyHash === apiKeyHash && project.apiKeyRevokedAt === null);
 }
 
 export function listMemoryEndpointMetrics(slug: string) {
@@ -374,7 +380,7 @@ function maskAttributes(attributes: Record<string, unknown>) {
 }
 
 function spanKind(name: string, attributes: Record<string, unknown>): MemorySpan["kind"] {
-  const value = `${name} ${String(attributes["db.system"] ?? "")} ${String(attributes["http.host"] ?? "")}`.toLowerCase();
+  const value = `${name} ${String(attributes["db.system"] ?? "")} ${String(attributes["http.host"] ?? "")} ${String(attributes["url.full"] ?? "")}`.toLowerCase();
   if (/redis|cache/.test(value)) return "cache";
   if (/select|insert|update|delete|postgres|mysql|mongo|db\./.test(value)) return "database";
   if (/http|stripe|provider|external/.test(value)) return "external";
@@ -439,18 +445,35 @@ export function runMemoryVerification(slug: string, endpoint: string) {
 
 export function createMemoryProject(input: { name: string; framework: string; environment: string }) {
   const slug = `${input.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${nanoid(4).toLowerCase()}`;
+  const apiKeyPrefix = `tvx_${input.environment}_${slug.slice(0, 10)}`;
+  const apiKey = createProjectApiKey(apiKeyPrefix);
   const project: MemoryProject = {
     id: Math.max(...memoryStore.projects.map(item => item.id)) + 1,
     ...input,
     slug,
     requestCount: 0,
     status: "healthy",
-    apiKeyPrefix: `tvx_${input.environment}_${slug.slice(0, 10)}`,
+    apiKeyPrefix,
+    apiKeyHash: hashProjectApiKey(apiKey),
+    apiKeyVersion: 1,
+    apiKeyLastRotatedAt: now(),
+    apiKeyRevokedAt: null,
     createdAt: now(),
     updatedAt: now(),
   };
   memoryStore.projects.unshift(project);
-  return project;
+  return { project, apiKey };
+}
+
+export function rotateMemoryProjectApiKey(currentApiKey: string) {
+  const project = projectByKey(currentApiKey);
+  if (!project) throw new Error("Invalid project API key");
+  const apiKey = createProjectApiKey(project.apiKeyPrefix);
+  project.apiKeyHash = hashProjectApiKey(apiKey);
+  project.apiKeyVersion += 1;
+  project.apiKeyLastRotatedAt = now();
+  project.updatedAt = now();
+  return { project, apiKey };
 }
 
 export function ingestMemoryTelemetry(input: { apiKeyPrefix: string; environment?: string; requests: number; rps: number; p95: number; p99?: number; errorRateBps?: number; cpu?: number; memory?: number }) {

@@ -4,6 +4,7 @@ import { getDb } from "./db";
 import { aiInvestigations, issues, projects, spans, traces } from "../drizzle/schema";
 import { evaluateAlertRules, getProjectBySlug, getIssue } from "./trevixData";
 import { invokeLLM } from "./_core/llm";
+import { hashProjectApiKey } from "./apiKey";
 import { buildEndpointOptimization, getMemoryInvestigation, getMemoryProjectByApiKey, getMemoryTrace, investigateMemoryIssue, ingestMemoryOtlpTraces, listMemoryEndpointMetrics, listMemoryTraces } from "./memoryStore";
 
 const SENSITIVE = /authorization|cookie|x-api-key|api-key|token|password|secret|client-secret|database-url|connection-string/i;
@@ -12,7 +13,13 @@ const maskSql = (value: string) => value.replace(/'(?:''|[^'])*'/g, "?").replace
 const sanitizeAttributes = (attributes: Record<string, unknown>) => Object.fromEntries(Object.entries(attributes).map(([key, value]) => [key, typeof value === "string" && /sql|query|statement/i.test(key) ? maskSql(value) : maskValue(key, value)]));
 const attrValue = (attrs: Record<string, unknown>, key: string) => attrs[key] ?? attrs[`stringValue.${key}`] ?? attrs[`${key}`];
 const normalizeAttrs = (attrs: any[] = []) => Object.fromEntries(attrs.map(item => { const key = item.key ?? "attribute"; const value = item.value ?? {}; return [key, value.stringValue ?? value.intValue ?? value.doubleValue ?? value.boolValue ?? value]; }));
-const spanKind = (name: string, attrs: Record<string, unknown>): "application" | "database" | "external" | "cache" => { const value = `${name} ${attrValue(attrs, "db.system") ?? ""} ${attrValue(attrs, "http.host") ?? ""}`.toLowerCase(); if (/redis|cache/.test(value)) return "cache"; if (/select|insert|update|delete|postgres|mysql|mongo|db\./.test(value)) return "database"; if (/http|stripe|provider|external/.test(value)) return "external"; return "application"; };
+const spanKind = (name: string, attrs: Record<string, unknown>, otelKind?: unknown): "application" | "database" | "external" | "cache" => {
+  const value = `${name} ${attrValue(attrs, "db.system") ?? ""} ${attrValue(attrs, "http.host") ?? ""} ${attrValue(attrs, "url.full") ?? ""}`.toLowerCase();
+  if (/redis|cache/.test(value)) return "cache";
+  if (/select|insert|update|delete|postgres|mysql|mongo|db\./.test(value)) return "database";
+  if (otelKind === 3 || /http|stripe|provider|external/.test(value)) return "external";
+  return "application";
+};
 const numberValue = (value: unknown, fallback = 0) => { const n = Number(value); return Number.isFinite(n) ? n : fallback; };
 const traceReadCache = new Map<string, { expiresAt: number; value: Promise<unknown> }>();
 
@@ -31,7 +38,7 @@ export type OtlpInput = { resourceSpans?: Array<{ resource?: { attributes?: any[
 export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
   const db = await getDb();
   if (!db) return ingestMemoryOtlpTraces(apiKey, payload);
-  const matches = await db.select().from(projects).where(eq(projects.apiKeyPrefix, apiKey)).limit(1);
+  const matches = await db.select().from(projects).where(eq(projects.apiKeyHash, hashProjectApiKey(apiKey))).limit(1);
   const project = matches[0];
   if (!project) throw new Error("Invalid project API key");
 
@@ -45,7 +52,7 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
 
   const traceRows: any[] = [];
   const spanRows: any[] = [];
-  const detectionCandidates = new Map<string, { type: "N+1 query" | "Slow endpoint"; endpoint: string; items: any[]; durationMs: number; nPlusOneName?: string; nPlusOneCount?: number }>();
+  const detectionCandidates = new Map<string, { type: "N+1 query" | "Slow endpoint" | "Error spike"; endpoint: string; items: any[]; durationMs: number; nPlusOneName?: string; nPlusOneCount?: number }>();
   let maxDurationMs = 0;
   let maxNPlusOneCount = 0;
   let maxErrorRatePercent = 0;
@@ -55,16 +62,22 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
     const durationMs = Math.max(...durations, 0);
     const root = items.find(item => !item.parentSpanId) ?? items[0];
     const rootAttrs = sanitizeAttributes(normalizeAttrs(root.attributes));
-    const endpoint = String(attrValue(rootAttrs, "http.route") ?? attrValue(rootAttrs, "http.target") ?? root.name ?? "unknown");
-    const trace = { id: traceId, projectId: project.id, environment: project.environment, serviceName: String(attrValue(rootAttrs, "service.name") ?? root.resource?.resource?.attributes?.[0]?.value?.stringValue ?? "unknown"), operationName: String(root.name ?? endpoint), endpoint, durationMs, statusCode: numberValue(attrValue(rootAttrs, "http.status_code"), 200), spanCount: items.length };
+    const route = String(attrValue(rootAttrs, "http.route") ?? attrValue(rootAttrs, "url.path") ?? attrValue(rootAttrs, "http.target") ?? root.name ?? "unknown");
+    const method = String(attrValue(rootAttrs, "http.method") ?? attrValue(rootAttrs, "http.request.method") ?? "GET");
+    const endpoint = `${method} ${route}`;
+    const statusCode = numberValue(attrValue(rootAttrs, "http.status_code") ?? attrValue(rootAttrs, "http.response.status_code"), 200);
+    const trace = { id: traceId, projectId: project.id, environment: project.environment, serviceName: String(attrValue(rootAttrs, "service.name") ?? root.resource?.resource?.attributes?.[0]?.value?.stringValue ?? "unknown"), operationName: String(root.name ?? endpoint), endpoint, durationMs, statusCode, spanCount: items.length };
     traceRows.push(trace);
 
-    const dbSpans = items.filter(item => spanKind(String(item.name ?? ""), normalizeAttrs(item.attributes)) === "database");
+    const dbSpans = items.filter(item => spanKind(String(item.name ?? ""), normalizeAttrs(item.attributes), item.kind) === "database");
     const similar = new Map<string, number>();
     dbSpans.forEach(item => similar.set(String(item.name ?? "query"), (similar.get(String(item.name ?? "query")) ?? 0) + 1));
     const nPlusOne = [...similar.entries()].find(([, count]) => count >= 10);
     const nPlusOneCount = Math.max(0, ...similar.values());
-    const errorRatePercent = items.length === 0 ? 0 : items.filter(item => numberValue(attrValue(sanitizeAttributes(normalizeAttrs(item.attributes)), "http.status_code"), 200) >= 500).length / items.length * 100;
+    const errorRatePercent = items.length === 0 ? 0 : items.filter(item => {
+      const attrs = sanitizeAttributes(normalizeAttrs(item.attributes));
+      return numberValue(attrValue(attrs, "http.status_code") ?? attrValue(attrs, "http.response.status_code"), 200) >= 500;
+    }).length / items.length * 100;
     maxDurationMs = Math.max(maxDurationMs, durationMs);
     maxNPlusOneCount = Math.max(maxNPlusOneCount, nPlusOneCount);
     maxErrorRatePercent = Math.max(maxErrorRatePercent, errorRatePercent);
@@ -73,11 +86,11 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
       const attrs = sanitizeAttributes(normalizeAttrs(item.attributes));
       const startOffsetMs = Math.max(0, Math.round((numberValue(item.startTimeUnixNano) - numberValue(root.startTimeUnixNano)) / 1_000_000));
       const duration = Math.max(1, Math.round(numberValue(item.durationMs ?? (numberValue(item.endTimeUnixNano) - numberValue(item.startTimeUnixNano)) / 1_000_000, 1)));
-      spanRows.push({ id: item.spanId, traceId, projectId: project.id, parentSpanId: item.parentSpanId ?? null, serviceName: String(attrValue(attrs, "service.name") ?? "unknown"), name: String(item.name ?? "span"), kind: spanKind(String(item.name ?? ""), attrs), startOffsetMs, durationMs: duration, statusCode: numberValue(attrValue(attrs, "http.status_code"), 200), attributesJson: JSON.stringify(attrs) });
+      spanRows.push({ id: `${traceId}:${item.spanId}`, traceId, projectId: project.id, parentSpanId: item.parentSpanId ?? null, serviceName: String(attrValue(attrs, "service.name") ?? "unknown"), name: String(item.name ?? "span"), kind: spanKind(String(item.name ?? ""), attrs, item.kind), startOffsetMs, durationMs: duration, statusCode: numberValue(attrValue(attrs, "http.status_code") ?? attrValue(attrs, "http.response.status_code"), 200), attributesJson: JSON.stringify(attrs) });
     }
 
-    if (durationMs > 500 || nPlusOne) {
-      const type = nPlusOne ? "N+1 query" : "Slow endpoint";
+    if (durationMs > 500 || nPlusOne || statusCode >= 500) {
+      const type = nPlusOne ? "N+1 query" : statusCode >= 500 ? "Error spike" : "Slow endpoint";
       const key = `${type}:${endpoint}`;
       if (!detectionCandidates.has(key)) detectionCandidates.set(key, { type, endpoint, items, durationMs, nPlusOneName: nPlusOne?.[0], nPlusOneCount: nPlusOne?.[1] });
     }
@@ -97,14 +110,30 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
     if (recentDuplicate) continue;
     const issueId = `issue-${nanoid(8)}`;
     const isNPlusOne = candidate.type === "N+1 query";
-    await db.insert(issues).values({ id: issueId, projectId: project.id, type: candidate.type, severity: isNPlusOne ? "high" : candidate.durationMs > 1500 ? "critical" : "medium", status: "open", endpoint: candidate.endpoint, title: isNPlusOne ? `Repeated ${candidate.nPlusOneName} queries detected in ${candidate.endpoint}` : `Slow trace detected for ${candidate.endpoint}`, ageLabel: "Just now", impact: `trace ${candidate.durationMs}ms`, evidence: isNPlusOne ? `${candidate.nPlusOneCount} similar database spans` : `${candidate.durationMs}ms total duration`, owner: "Unassigned", summary: `Detected from an incoming OTLP batch with ${candidate.items.length} spans.`, rootCause: isNPlusOne ? `The trace contains ${candidate.nPlusOneCount} repeated database spans named ${candidate.nPlusOneName}.` : `The trace duration exceeded the configured bottleneck threshold.`, confidence: isNPlusOne ? 90 : 76 });
+    const isErrorSpike = candidate.type === "Error spike";
+    await db.insert(issues).values({
+      id: issueId,
+      projectId: project.id,
+      type: candidate.type,
+      severity: isNPlusOne ? "high" : isErrorSpike ? "high" : candidate.durationMs > 1500 ? "critical" : "medium",
+      status: "open",
+      endpoint: candidate.endpoint,
+      title: isNPlusOne ? `Repeated ${candidate.nPlusOneName} queries detected in ${candidate.endpoint}` : isErrorSpike ? `Server error detected for ${candidate.endpoint}` : `Slow trace detected for ${candidate.endpoint}`,
+      ageLabel: "Just now",
+      impact: isErrorSpike ? "HTTP 5xx" : `trace ${candidate.durationMs}ms`,
+      evidence: isNPlusOne ? `${candidate.nPlusOneCount} similar database spans` : isErrorSpike ? "HTTP 5xx status" : `${candidate.durationMs}ms total duration`,
+      owner: "Unassigned",
+      summary: `Detected from an incoming OTLP batch with ${candidate.items.length} spans.`,
+      rootCause: isNPlusOne ? `The trace contains ${candidate.nPlusOneCount} repeated database spans named ${candidate.nPlusOneName}.` : isErrorSpike ? "The endpoint returned a server error." : "The trace duration exceeded the configured bottleneck threshold.",
+      confidence: isNPlusOne ? 90 : isErrorSpike ? 89 : 76,
+    });
     detectedIssues += 1;
   }
   traceReadCache.clear();
   return { accepted: true, traces: byTrace.size, spans: inputSpans.length, detectedIssues };
 }
 export async function ingestOtlpMetrics(apiKey: string, payload: any) {
-  const project = await (async () => { const db = await getDb(); if (!db) return getMemoryProjectByApiKey(apiKey); return (await db.select().from(projects).where(eq(projects.apiKeyPrefix, apiKey)).limit(1))[0]; })();
+  const project = await (async () => { const db = await getDb(); if (!db) return getMemoryProjectByApiKey(apiKey); return (await db.select().from(projects).where(eq(projects.apiKeyHash, hashProjectApiKey(apiKey))).limit(1))[0]; })();
   if (!project) throw new Error("Invalid project API key");
   const metrics = (payload.resourceMetrics ?? []).flatMap((resource: any) => (resource.scopeMetrics ?? []).flatMap((scope: any) => scope.metrics ?? []));
   const values = metrics.flatMap((metric: any) => [metric.gauge?.dataPoints?.at(-1)?.asDouble, metric.gauge?.dataPoints?.at(-1)?.asInt, metric.sum?.dataPoints?.at(-1)?.asDouble, metric.sum?.dataPoints?.at(-1)?.asInt]).map(Number).filter(Number.isFinite);
@@ -118,7 +147,7 @@ export async function ingestOtlpLogs(apiKey: string, payload: any) {
     const logs = (payload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
     return { accepted: true, logs: logs.length, projectId: project.id };
   }
-  const project = (await db.select().from(projects).where(eq(projects.apiKeyPrefix, apiKey)).limit(1))[0];
+  const project = (await db.select().from(projects).where(eq(projects.apiKeyHash, hashProjectApiKey(apiKey))).limit(1))[0];
   if (!project) throw new Error("Invalid project API key");
   const logs = (payload.resourceLogs ?? []).flatMap((resource: any) => (resource.scopeLogs ?? []).flatMap((scope: any) => scope.logRecords ?? []));
   return { accepted: true, logs: logs.length, projectId: project.id };

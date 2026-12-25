@@ -50,6 +50,13 @@
       "when": 1798185122818,
       "tag": "0006_next_lizard",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "5",
+      "when": 1798185665988,
+      "tag": "0007_brown_mauler",
+      "breakpoints": true
     }
   ]
 }

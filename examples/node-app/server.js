@@ -26,6 +26,15 @@ app.get("/fast", async (_request, response, next) => {
   }
 });
 
+app.get("/slow", async (_request, response, next) => {
+  try {
+    await pool.query("SELECT SLEEP(0.65)");
+    response.json({ endpoint: "/slow", status: "ok", databaseDelayMs: 650 });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get("/orders", async (_request, response, next) => {
   try {
     for (let index = 0; index < 12; index += 1) {
@@ -36,6 +45,30 @@ app.get("/orders", async (_request, response, next) => {
       status: "ok",
       databaseQueries: 12,
       note: "The repeated database calls intentionally simulate an N+1 pattern.",
+    });
+
+    app.get("/error", (_request, response) => {
+      response.status(500).json({
+        endpoint: "/error",
+        status: "controlled-error",
+        message: "Synthetic controlled 500 response",
+      });
+    });
+
+    app.get("/external-slow", async (_request, response, next) => {
+      try {
+        const externalUrl = process.env.EXTERNAL_SERVICE_URL ?? "http://127.0.0.1:3101/slow";
+        const externalResponse = await fetch(externalUrl);
+        const externalBody = await externalResponse.json();
+        response.json({
+          endpoint: "/external-slow",
+          status: "ok",
+          externalStatus: externalResponse.status,
+          externalBody,
+        });
+      } catch (error) {
+        next(error);
+      }
     });
   } catch (error) {
     next(error);

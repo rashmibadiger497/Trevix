@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ingestMemoryOtlpTraces, ingestMemoryTelemetry, listMemoryEndpointMetrics, listMemoryTraces, memoryStore } from "./memoryStore";
+import { getMemoryProjectByApiKey, ingestMemoryOtlpTraces, ingestMemoryTelemetry, listMemoryEndpointMetrics, listMemoryTraces, memoryStore, rotateMemoryProjectApiKey } from "./memoryStore";
 
 describe("memory backend", () => {
   it("turns live telemetry into bottleneck issues", () => {
@@ -54,5 +54,20 @@ describe("memory backend", () => {
         title: "Batch repeated database calls",
       },
     });
+
+  });
+
+  it("isolates project API keys and rotates keys without accepting the old key", () => {
+    const atlas = getMemoryProjectByApiKey("tvx_prod_atlas");
+    const mercury = getMemoryProjectByApiKey("tvx_prod_mercury");
+    expect(atlas?.id).toBe(1);
+    expect(mercury?.id).toBe(2);
+    expect(atlas?.id).not.toBe(mercury?.id);
+
+    const rotated = rotateMemoryProjectApiKey("tvx_prod_atlas");
+    expect(rotated.project.id).toBe(1);
+    expect(rotated.apiKey).not.toBe("tvx_prod_atlas");
+    expect(getMemoryProjectByApiKey("tvx_prod_atlas")).toBeUndefined();
+    expect(getMemoryProjectByApiKey(rotated.apiKey)?.id).toBe(1);
   });
 });

@@ -3,12 +3,13 @@ import { nanoid } from "nanoid";
 import { getDb } from "./db";
 import { notifyOwner } from "./_core/notification";
 import { alertDeliveries, alertRules, issues, projects, recommendations, telemetrySnapshots, verificationRuns } from "../drizzle/schema";
-import { createMemoryProject, evaluateMemoryAlertRules, getMemoryIssue, getMemoryOverview, getMemoryProjectBySlug, ingestMemoryTelemetry, memoryStore, runMemoryVerification, setMemoryIssueStatus, setMemoryRecommendationStatus } from "./memoryStore";
+import { createProjectApiKey, hashProjectApiKey } from "./apiKey";
+import { createMemoryProject, evaluateMemoryAlertRules, getMemoryIssue, getMemoryOverview, getMemoryProjectBySlug, ingestMemoryTelemetry, memoryStore, rotateMemoryProjectApiKey, runMemoryVerification, setMemoryIssueStatus, setMemoryRecommendationStatus } from "./memoryStore";
 
 const seedProjects = [
-  { name: "Atlas API", slug: "atlas-api", framework: "Node.js · Fastify", environment: "production", requestCount: 14200000, status: "healthy" as const, apiKeyPrefix: "tvx_prod_atlas" },
-  { name: "Mercury Checkout", slug: "mercury-checkout", framework: "Django · REST", environment: "production", requestCount: 8700000, status: "attention" as const, apiKeyPrefix: "tvx_prod_mercury" },
-  { name: "Northstar Web", slug: "northstar-web", framework: "Go · chi", environment: "staging", requestCount: 5100000, status: "healthy" as const, apiKeyPrefix: "tvx_stg_northstar" },
+  { name: "Atlas API", slug: "atlas-api", framework: "Node.js · Fastify", environment: "production", requestCount: 14200000, status: "healthy" as const, apiKeyPrefix: "tvx_prod_atlas", apiKeyHash: hashProjectApiKey("tvx_prod_atlas") },
+  { name: "Mercury Checkout", slug: "mercury-checkout", framework: "Django · REST", environment: "production", requestCount: 8700000, status: "attention" as const, apiKeyPrefix: "tvx_prod_mercury", apiKeyHash: hashProjectApiKey("tvx_prod_mercury") },
+  { name: "Northstar Web", slug: "northstar-web", framework: "Go · chi", environment: "staging", requestCount: 5100000, status: "healthy" as const, apiKeyPrefix: "tvx_stg_northstar", apiKeyHash: hashProjectApiKey("tvx_stg_northstar") },
 ];
 
 const seedIssues = [
@@ -190,11 +191,30 @@ export async function createProject(input: { name: string; framework: string; en
   const db = await getDb();
   if (!db) return createMemoryProject(input);
   const slug = `${input.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${nanoid(4).toLowerCase()}`;
-  const [created] = await db.insert(projects).values({ ...input, slug, requestCount: 0, status: "healthy", apiKeyPrefix: `tvx_${input.environment}_${slug.slice(0, 10)}` }).$returningId();
+  const apiKeyPrefix = `tvx_${input.environment}_${slug.slice(0, 10)}`;
+  const apiKey = createProjectApiKey(apiKeyPrefix);
+  const [created] = await db.insert(projects).values({ ...input, slug, requestCount: 0, status: "healthy", apiKeyPrefix, apiKeyHash: hashProjectApiKey(apiKey), apiKeyVersion: 1, apiKeyLastRotatedAt: new Date() }).$returningId();
   if (!created?.id) return undefined;
   const rows = await db.select().from(projects).where(eq(projects.id, created.id)).limit(1);
   clearReadCache();
-  return rows[0];
+  return { project: rows[0], apiKey };
+}
+
+export async function rotateProjectApiKey(currentApiKey: string) {
+  const db = await getDb();
+  if (!db) return rotateMemoryProjectApiKey(currentApiKey);
+  const apiKeyHash = hashProjectApiKey(currentApiKey);
+  const project = (await db.select().from(projects).where(eq(projects.apiKeyHash, apiKeyHash)).limit(1))[0];
+  if (!project || project.apiKeyRevokedAt) throw new Error("Invalid project API key");
+  const apiKey = createProjectApiKey(project.apiKeyPrefix);
+  await db.update(projects).set({
+    apiKeyHash: hashProjectApiKey(apiKey),
+    apiKeyVersion: project.apiKeyVersion + 1,
+    apiKeyLastRotatedAt: new Date(),
+    updatedAt: new Date(),
+  }).where(eq(projects.id, project.id));
+  clearReadCache();
+  return { project: { ...project, apiKeyVersion: project.apiKeyVersion + 1 }, apiKey };
 }
 
 export async function ingestTelemetry(input: { apiKeyPrefix: string; environment?: string; requests: number; rps: number; p95: number; p99?: number; errorRateBps?: number; cpu?: number; memory?: number }) {
@@ -202,7 +222,7 @@ export async function ingestTelemetry(input: { apiKeyPrefix: string; environment
   if (!db) {
     return ingestMemoryTelemetry(input);
   }
-  const matches = await db.select().from(projects).where(eq(projects.apiKeyPrefix, input.apiKeyPrefix)).limit(1);
+  const matches = await db.select().from(projects).where(eq(projects.apiKeyHash, hashProjectApiKey(input.apiKeyPrefix))).limit(1);
   const project = matches[0];
   if (!project) throw new Error("Invalid project API key");
   const p99 = input.p99 ?? Math.round(input.p95 * 1.48);

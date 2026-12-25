@@ -4,16 +4,16 @@ services:
     container_name: trevix-mysql
     restart: unless-stopped
     environment:
-      MYSQL_DATABASE: trevix
-      MYSQL_USER: trevix
-      MYSQL_PASSWORD: trevix
-      MYSQL_ROOT_PASSWORD: trevix-root
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-trevix}
+      MYSQL_USER: ${MYSQL_USER:-trevix}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
     ports:
-      - "${MYSQL_PORT:-3306}:3306"
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     volumes:
       - trevix_mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -ptrevix-root --silent"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$${MYSQL_ROOT_PASSWORD} --silent"]
       interval: 5s
       timeout: 5s
       retries: 20
