@@ -4,7 +4,7 @@ import { getDb } from "./db";
 import { notifyOwner } from "./_core/notification";
 import { alertDeliveries, alertRules, issues, projects, recommendations, telemetrySnapshots, verificationRuns } from "../drizzle/schema";
 import { createProjectApiKey, hashProjectApiKey } from "./apiKey";
-import { createMemoryProject, evaluateMemoryAlertRules, getMemoryIssue, getMemoryOverview, getMemoryProjectBySlug, ingestMemoryTelemetry, memoryStore, rotateMemoryProjectApiKey, runMemoryVerification, setMemoryIssueStatus, setMemoryRecommendationStatus } from "./memoryStore";
+import { createMemoryProject, evaluateMemoryAlertRules, getMemoryIssue, getMemoryOverview, getMemoryProjectByApiKey, getMemoryProjectBySlug, ingestMemoryTelemetry, memoryStore, rotateMemoryProjectApiKey, runMemoryVerification, setMemoryIssueStatus, setMemoryRecommendationStatus } from "./memoryStore";
 
 const seedProjects = [
   { name: "Atlas API", slug: "atlas-api", framework: "Node.js · Fastify", environment: "production", requestCount: 14200000, status: "healthy" as const, apiKeyPrefix: "tvx_prod_atlas", apiKeyHash: hashProjectApiKey("tvx_prod_atlas") },
