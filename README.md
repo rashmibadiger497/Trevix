@@ -108,6 +108,10 @@ pnpm dogfood:traffic
 
 The generator exercises ordinary routes and sends synthetic normal, slow, N+1, and error traces. It prints counts and stops on Ctrl+C. Production traffic is blocked unless `DOGFOOD_ALLOW_PRODUCTION=true` is explicitly set. See [DOGFOOD_LOG.md](./DOGFOOD_LOG.md) for the friction log template.
 
+## Deploy on Render
+
+[`render.yaml`](./render.yaml) defines the `trevix` Node web service. It installs the pinned pnpm version, runs `pnpm build`, starts with `pnpm start`, and checks `/api/health`. The Blueprint enables automatic deploys from `main`. To connect this repository, create a Render Blueprint from the repo and review the service environment values. Set `DATABASE_URL` to use durable MySQL storage; without it, the service uses the in-memory fallback.
+
 ## Repository map
 
 ```text
