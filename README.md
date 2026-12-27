@@ -1,283 +1,145 @@
 # Trevix
 
-<div align="center">
+**OpenTelemetry-native API observability for finding slow paths and tracing them across services.** Trevix ingests traces, metrics, and logs; groups data by project and environment; compares endpoint latency with a rolling baseline; and routes matching alerts to signed webhooks.
 
-### API performance intelligence for teams that ship
+[Open the live app](https://trevix.onrender.com) | [Open the static preview](https://rashmibadiger497.github.io/Trevix/) | [View source](https://github.com/rashmibadiger497/Trevix)
 
-[![Live on Render](https://img.shields.io/badge/Live%20on-Render-46E3B7?style=for-the-badge&logo=render&logoColor=white)](https://trevix.onrender.com)
-[![GitHub Pages](https://img.shields.io/badge/Static-GitHub%20Pages-181717?style=for-the-badge&logo=github&logoColor=white)](https://rashmibadiger497.github.io/Trevix/)
-[![Tests](https://img.shields.io/badge/Tests-13%20passing-7C3AED?style=for-the-badge&logo=vitest&logoColor=white)](#quality)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](#tech-stack)
+## What Trevix includes
 
-**Trevix turns production telemetry into evidence-backed bottleneck detection, developer-focused optimization guidance, and controlled verification.**
+- OTLP/HTTP ingestion for traces, metrics, and logs, with project/environment-scoped ingestion keys.
+- Trace and span views with W3C trace context, correlated logs and metric exemplars, and shareable trace links.
+- Detection for slow endpoints and spans, repeated database calls (N+1 patterns), blocking work, and server errors.
+- Current p95/p99 latency, a rolling seven-day baseline, regression deltas, and anomaly scores.
+- A service dependency map derived from cross-service parent/child spans, with hop latency and error rates.
+- Environment-scoped webhook rules, HMAC signatures, retries, cooldown/deduplication, recovery events, a test runner, and a delivery log.
+- Hashed project/environment ingestion keys, one-time secret display, revocation, overlapping rotation, usage timestamps, and rate limits.
+- Per-environment retention settings and a one-click sample trace that populates the service map without silently sending demo alerts.
+- Recommendations and a Fix Lab view for reviewing and comparing a proposed change.
 
-[Open live app](https://trevix.onrender.com) · [Open static demo](https://rashmibadiger497.github.io/Trevix/) · [View source](https://github.com/rashmibadiger497/Trevix)
-
-</div>
-
----
-
-## What Trevix does
-
-Trevix follows a complete observability-to-optimization workflow:
+## How a trace gets to an alert
 
 ```mermaid
 flowchart LR
-    A[Application] -->|OTLP HTTP| B[Trevix ingestion]
-    B --> C[Normalize + mask]
-    C --> D[Endpoint aggregation]
-    D --> E[Bottleneck detection]
-    E --> F[Evidence + recommendations]
-    F --> G[Human-reviewed fix]
-    G --> H[Controlled verification]
+    A[Instrumented service] -->|OTLP HTTP + scoped key| B[Express ingestion]
+    B --> C[Validate and scope by project/environment]
+    C --> D[Store traces, spans, logs, and metrics]
+    D --> E[Aggregate endpoint and service latency]
+    E --> F[Detect bottlenecks and baseline regressions]
+    F --> G[Dashboard, trace links, and correlated evidence]
+    F --> H[Environment-scoped alert rule]
+    H --> I[Signed webhook, retries, cooldown, recovery]
 ```
 
-- **Capture** HTTP, database, cache, and external-service spans from OpenTelemetry.
-- **Normalize** durations and mask sensitive attributes before persistence.
-- **Detect** slow endpoints, repeated database calls, error spikes, and regressions.
-- **Explain** endpoint-level p50, p95, p99, error rate, database work, and external dependency work.
-- **Recommend** concrete optimization directions with effort and risk.
-- **Verify** before-and-after performance through the Fix Lab workflow.
+Services send OTLP JSON to Trevix. The ingestion route checks the project key, applies a rate limit, validates the payload, and associates records with their project and environment. Trevix uses trace/span IDs and parent relationships to connect services, logs, and metric exemplars. The dashboard derives endpoint and dependency summaries from those records. Matching rules create signed webhook deliveries and record their outcomes.
 
-> Trevix never changes production code or infrastructure automatically. Developers remain in control.
+## Technology
 
----
-
-## Live deployments
-
-| Deployment | URL | Purpose |
-|---|---|---|
-| Full Render app | https://trevix.onrender.com | Express, tRPC, OTLP ingestion, UI, and in-memory fallback |
-| GitHub Pages demo | https://rashmibadiger497.github.io/Trevix/ | Static frontend preview |
-
-The free Render instance sleeps after inactivity and may take up to roughly 50 seconds to wake.
-
----
-
-## Key features
-
-| Area | Included |
+| Layer | Stack |
 |---|---|
-| Dashboard | Live overview, project context, latency, traffic, errors, and health |
-| Telemetry | OTLP traces, metrics, and logs HTTP ingestion |
-| Detection | Slow endpoint, N+1 query, error spike, and regression rules |
-| Endpoint analysis | p50/p95/p99, average latency, error rate, DB/external span counts |
-| Traces | Persisted trace waterfall with span timing and masked attributes |
-| Recommendations | Endpoint-specific optimization guidance with effort and risk |
-| Fix Lab | Investigation → recommendation → controlled verification sequence |
-| Projects | Project creation, API key rotation, project-scoped data |
-| Security | Hashed project keys, rate limiting, OTLP validation, secret-safe configuration |
-| Persistence | MySQL/Drizzle support plus an in-memory development fallback |
+| Web app | React 19, TypeScript 5.9, Vite 7, Tailwind CSS 4, Radix UI, Wouter |
+| Data fetching | tRPC 11, TanStack Query, SuperJSON |
+| Server | Node.js, Express 4, TypeScript, tRPC |
+| Telemetry | OpenTelemetry OTLP/HTTP trace, metric, and log ingestion; Node SDK instrumentation for dogfooding |
+| Persistence | MySQL through Drizzle ORM and mysql2 when `DATABASE_URL` is set; in-memory store otherwise |
+| Tests | Vitest |
 
----
+## Run locally
 
-## Architecture
+Requirements: Node.js 22 or newer and pnpm 10.
+
+```bash
+pnpm install
+pnpm dev
+```
+
+Open `http://127.0.0.1:3000`. The landing page is `/`; the dashboard is `/overview`. Without `DATABASE_URL`, Trevix uses the in-memory store, so data is reset when the server restarts.
+
+To use MySQL, set `DATABASE_URL` in `.env`, then apply the checked-in migrations and start the app:
+
+```bash
+pnpm db:migrate
+pnpm dev
+```
+
+`pnpm check`, `pnpm test`, and `pnpm build` run the TypeScript check, Vitest suite, and production build respectively.
+
+## Connect an application
+
+In the dashboard, choose a project and environment, create an ingestion key, and open **Connect Your App**. The quickstart provides Node.js/OpenTelemetry, Collector YAML, and curl examples.
+
+The OTLP trace URL is:
 
 ```text
-client/
-  src/pages/Home.tsx       Workspace UI and feature views
-  src/App.tsx             Route map and application shell
-  src/index.css           Responsive Trevix design system
-
-server/
-  _core/index.ts          Express server and ingestion routes
-  trevixRouter.ts         tRPC procedures
-  trevixData.ts           Project, issue, recommendation, and verification logic
-  trevixAdvanced.ts       OTLP parsing, trace storage, detection, and investigation
-  memoryStore.ts          Free-hosting and local fallback backend
-  apiKey.ts               Project API-key creation and hashing
-  otlpValidation.ts       Strict OTLP payload validation
-  _core/rateLimit.ts      Per-project/IP ingestion limits
-
-drizzle/
-  schema.ts               MySQL schema and constraints
-  0000...0007*.sql        Checked-in migrations
-
-examples/node-app/
-  server.js               Separate Express test application
-  instrumentation.js      OpenTelemetry NodeSDK configuration
-  external-service.js     Slow external dependency
-  e2e.mjs                 Real OTLP end-to-end verification
+http://127.0.0.1:3000/api/ingest/otlp/v1/traces
 ```
 
----
-
-## Telemetry endpoints
-
-All OTLP endpoints require:
+Trevix requires the project key in this header:
 
 ```http
-X-Trevix-Project-Key: <project-api-key>
+X-Trevix-Project-Key: <project-and-environment-scoped-key>
 ```
 
-| Endpoint | Purpose |
-|---|---|
-| `POST /api/ingest/otlp/v1/traces` | OTLP JSON trace batches |
-| `POST /api/ingest/otlp/v1/metrics` | OTLP JSON metrics |
-| `POST /api/ingest/otlp/v1/logs` | OTLP JSON logs |
-| `POST /api/telemetry/ingest` | Validated project telemetry snapshots |
-| `GET /api/health` | Service health |
+The dashboard's exporter examples also include a Bearer header, but the `X-Trevix-Project-Key` header is what authenticates OTLP ingestion. The metrics and logs routes are `/api/ingest/otlp/v1/metrics` and `/api/ingest/otlp/v1/logs`.
 
-The application accepts OTLP HTTP JSON payloads and validates them before processing.
+## Try the sample trace
 
----
+Open **Traces** in the dashboard and choose **Load Sample Multi-Service Trace**. It creates a tagged `api-gateway -> orders-service -> payments-db` trace with an N+1 pattern, a downstream 500, and correlated log/metric records. The sample is clearly marked, stored in development, and skips alert evaluation so it does not quietly trigger configured webhooks.
 
-## Local development
+## Optional self-dogfooding
 
-### Requirements
+Self-instrumentation is opt-in and requires a project/environment-scoped key. Stop any existing Trevix process on port 3000 first. In PowerShell, start Trevix with tracing enabled:
 
-- Node.js 22+
-- pnpm 10+
-- Docker Desktop for local MySQL
-
-### Install
-
-```bash
-corepack enable
-corepack prepare pnpm@10.18.0 --activate
-pnpm install --frozen-lockfile
+```powershell
+$env:TREVIX_API_KEY = "<development ingestion key>"
+$env:TREVIX_ENVIRONMENT = "development"
+$env:OTEL_SERVICE_NAME = "trevix-self"
+pnpm dogfood:start
 ```
 
-### Start with MySQL
+In a second terminal, start the traffic generator. It defaults to 36 hours and one cycle per minute; set the duration to 24 or 48 for those run lengths.
 
-```bash
-cp .env.example .env
-# Set secure MYSQL_PASSWORD, MYSQL_ROOT_PASSWORD, and DATABASE_URL
-
-docker compose up -d mysql
-pnpm db:migrate
-pnpm dev
+```powershell
+$env:TREVIX_API_KEY = "<development ingestion key>"
+$env:TREVIX_ENVIRONMENT = "development"
+$env:DOGFOOD_DURATION_HOURS = "36"
+$env:DOGFOOD_INTERVAL_SECONDS = "60"
+pnpm dogfood:traffic
 ```
 
-Open:
+The generator exercises ordinary routes and sends synthetic normal, slow, N+1, and error traces. It prints counts and stops on Ctrl+C. Production traffic is blocked unless `DOGFOOD_ALLOW_PRODUCTION=true` is explicitly set. See [DOGFOOD_LOG.md](./DOGFOOD_LOG.md) for the friction log template.
+
+## Repository map
 
 ```text
-http://127.0.0.1:3000
+client/src/
+  App.tsx                 Routes, app shell, and themed loading overlay
+  pages/Landing.tsx       Product landing page
+  pages/Home.tsx          Dashboard, traces, dependency map, keys, and alerts
+  index.css               Trevix tokens and responsive styling
+
+server/
+  _core/index.ts          Express server, OTLP routes, tRPC, and Vite setup
+  trevixRouter.ts         Dashboard and project tRPC procedures
+  trevixData.ts           Projects, keys, retention, sample data, and webhooks
+  trevixAdvanced.ts       OTLP parsing, traces, metrics, detection, and map
+  memoryStore.ts          In-memory development and fallback store
+  apiKey.ts               API key generation and hashing
+  otlpValidation.ts       OTLP payload validation
+
+instrumentation.ts        Opt-in Trevix self-instrumentation
+scripts/                  Dogfood startup and traffic generator
+drizzle/                  MySQL schema and migrations
+examples/node-app/        Separate instrumented example application
 ```
 
-### Start without MySQL
-
-```bash
-pnpm dev
-```
-
-Without `DATABASE_URL`, Trevix uses the in-memory fallback. Data resets when the process restarts.
-
----
-
-## Real OpenTelemetry test application
-
-The repository includes a separate test application under `examples/node-app`.
-
-It creates real requests for:
-
-- Normal endpoints
-- Slow database queries
-- N+1 database query patterns
-- Controlled HTTP 500 responses
-- A slow external HTTP dependency
-
-Run it against a local or deployed Trevix service:
-
-```bash
-cd examples/node-app
-cp .env.example .env
-# Set TREVIX_PROJECT_KEY, MYSQL_USER, MYSQL_PASSWORD, and OTEL_EXPORTER_OTLP_ENDPOINT
-
-pnpm install
-pnpm e2e
-```
-
-The E2E script verifies actual HTTP requests, OTLP trace receipts, endpoint metrics, and detected issue types.
-
----
-
-## Database and migrations
-
-Trevix uses MySQL and Drizzle.
-
-```bash
-pnpm db:migrate
-```
-
-The checked-in migrations add:
-
-- Projects and API-key hashes
-- Telemetry snapshots
-- Issues and recommendations
-- Verification runs
-- Traces and spans
-- AI investigation history
-- Alert rules and deliveries
-- Foreign keys and query indexes
-
-The migration flow is designed to preserve existing data and add constraints safely.
-
----
-
-## Free deployment
-
-### Render
-
-The repository includes [`render.yaml`](./render.yaml).
-
-1. Sign in to Render.
-2. Create a new Blueprint from this repository.
-3. Choose the free `trevix` web service.
-4. Deploy.
-
-The free Render service uses the in-memory fallback when `DATABASE_URL` is absent.
-
-For durable data, configure `DATABASE_URL` with an external MySQL-compatible database and run migrations.
-
-### GitHub Pages
-
-The static frontend workflow is in [`.github/workflows/pages.yml`](./.github/workflows/pages.yml).
-
-GitHub Pages hosts the frontend only. Express, tRPC, OTLP ingestion, and MySQL require a backend host.
-
----
-
-## Quality
+## Tests and status
 
 ```bash
 pnpm check
 pnpm test
-pnpm build
 ```
 
-Current validation:
+The current suite contains 16 tests across six files, including OTLP validation, multi-service dependency edges, project/environment ingestion scoping, API key rotation overlap, and webhook cooldown/recovery behavior.
 
-- TypeScript check passes
-- 13 tests pass
-- Production build succeeds
-- Real OTLP E2E trace flow verified
-- Database persistence verified across server restart
+Trevix is an MVP for local development and demonstration. OTLP ingestion requires scoped keys, but dashboard tRPC procedures currently use public procedures and accept project/environment identifiers from the client. Add and enforce dashboard tenant authorization before hosting sensitive data for multiple independent customers. The in-memory fallback is also not durable; configure MySQL for persistence.
 
----
-
-## Security notes
-
-- Never commit `.env` or private credentials.
-- Use `.env.example` as the safe template.
-- Project API keys are stored as hashes.
-- OTLP payloads are validated and size-limited.
-- Ingestion endpoints are rate-limited.
-- Sensitive attributes are masked before persistence.
-- GitHub secret scanning and push protection should remain enabled.
-
----
-
-## Current status
-
-Trevix is ready for local development and demonstration.
-
-It is not yet a complete production SaaS launch because real AI-provider configuration, durable external database provisioning, full project authorization, real load-test verification, backup automation, and production monitoring still need completion.
-
----
-
-<div align="center">
-
-Built for evidence-backed API performance engineering.
-
-</div>
