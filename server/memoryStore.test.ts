@@ -57,7 +57,7 @@ describe("memory backend", () => {
 
   });
 
-  it("isolates project API keys and rotates keys without accepting the old key", () => {
+  it("isolates project API keys and preserves the old key only during rotation overlap", () => {
     const atlas = getMemoryProjectByApiKey("tvx_prod_atlas");
     const mercury = getMemoryProjectByApiKey("tvx_prod_mercury");
     expect(atlas?.id).toBe(1);
@@ -67,7 +67,14 @@ describe("memory backend", () => {
     const rotated = rotateMemoryProjectApiKey("tvx_prod_atlas");
     expect(rotated.project.id).toBe(1);
     expect(rotated.apiKey).not.toBe("tvx_prod_atlas");
-    expect(getMemoryProjectByApiKey("tvx_prod_atlas")).toBeUndefined();
+    expect(getMemoryProjectByApiKey("tvx_prod_atlas")?.id).toBe(1);
     expect(getMemoryProjectByApiKey(rotated.apiKey)?.id).toBe(1);
+
+    const previousKey = memoryStore.apiKeys.find(
+      key => key.projectId === 1 && key.keyPrefix === "tvx_prod_atlas"
+    );
+    expect(previousKey?.validUntil).toBeInstanceOf(Date);
+    if (previousKey) previousKey.validUntil = new Date(Date.now() - 1);
+    expect(getMemoryProjectByApiKey("tvx_prod_atlas")).toBeUndefined();
   });
 });
