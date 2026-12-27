@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+﻿import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
   Area,
@@ -42,6 +42,7 @@ import {
   Globe2,
   KeyRound,
   Layers3,
+  Link2,
   LifeBuoy,
   ListFilter,
   LockKeyhole,
@@ -70,6 +71,13 @@ import {
   Zap,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { trpc } from "@/lib/trpc";
 import {
@@ -121,24 +129,218 @@ const manageItems = [
   { label: "Settings", href: "/settings", icon: Settings2 },
 ];
 
+function traceDeepLink(projectSlug: string, environment: string, traceId: string) {
+  const url = new URL("/traces", window.location.origin);
+  url.searchParams.set("project", projectSlug);
+  url.searchParams.set("env", environment);
+  url.searchParams.set("trace", traceId);
+  return url.toString();
+}
+
+function updateQueryString(values: Record<string, string | null>) {
+  const url = new URL(window.location.href);
+  for (const [key, value] of Object.entries(values)) {
+    if (value) url.searchParams.set(key, value);
+    else url.searchParams.delete(key);
+  }
+  window.history.replaceState(window.history.state, "", url);
+}
+
+function relativeTime(value?: Date | string | null) {
+  if (!value) return "unknown";
+  const timestamp = new Date(value).getTime();
+  if (!Number.isFinite(timestamp)) return "unknown";
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h`;
+  return `${Math.floor(seconds / 86_400)}d`;
+}
+
+async function copyText(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+  const input = document.createElement("textarea");
+  input.value = value;
+  input.style.position = "fixed";
+  input.style.opacity = "0";
+  document.body.appendChild(input);
+  input.select();
+  const copied = document.execCommand("copy");
+  input.remove();
+  if (!copied) throw new Error("Clipboard access is unavailable");
+}
+
+function ConnectAppDialog({
+  open,
+  onOpenChange,
+  projectSlug,
+  environment,
+  apiKey,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  projectSlug: string;
+  environment: string;
+  apiKey?: string;
+}) {
+  const [tab, setTab] = useState<"node" | "collector" | "curl">("node");
+  const [copied, setCopied] = useState(false);
+  const traceEndpoint = `${window.location.origin}/api/ingest/otlp/v1/traces`;
+  const collectorEndpoint = `${window.location.origin}/api/ingest/otlp`;
+  const serviceName = `${projectSlug}-service`;
+  const snippets = {
+    node: `# npm install @opentelemetry/sdk-node @opentelemetry/resources @opentelemetry/auto-instrumentations-node @opentelemetry/exporter-trace-otlp-http\nimport { NodeSDK } from "@opentelemetry/sdk-node";\nimport { resourceFromAttributes } from "@opentelemetry/resources";\nimport { getNodeAutoInstrumentations } from "@opentelemetry/auto-instrumentations-node";\nimport { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";\n\nconst sdk = new NodeSDK({\n  resource: resourceFromAttributes({\n    "service.name": "${serviceName}",\n    "deployment.environment": "${environment}",\n  }),\n  traceExporter: new OTLPTraceExporter({\n    url: process.env.TREVIX_OTLP_ENDPOINT,\n    headers: {\n      Authorization: \`Bearer \${process.env.TREVIX_API_KEY}\`,\n      "X-Trevix-Project-Key": process.env.TREVIX_API_KEY ?? "",\n    },\n  }),\n  instrumentations: [getNodeAutoInstrumentations()],\n});\n\nsdk.start();\nprocess.on("SIGTERM", () => void sdk.shutdown());`,
+    collector: `receivers:\n  otlp:\n    protocols:\n      grpc:\n      http:\n\nexporters:\n  otlphttp/trevix:\n    endpoint: "${collectorEndpoint}"\n    traces_endpoint: "${traceEndpoint}"\n    headers:\n      Authorization: "Bearer \${TREVIX_API_KEY}"\n      X-Trevix-Project-Key: "\${TREVIX_API_KEY}"\n\nprocessors:\n  resource/trevix:\n    attributes:\n      - key: deployment.environment\n        value: "${environment}"\n        action: upsert\n\nservice:\n  pipelines:\n    traces:\n      receivers: [otlp]\n      processors: [resource/trevix, batch]\n      exporters: [otlphttp/trevix]`,
+    curl: `curl -fsS -X POST "$TREVIX_OTLP_ENDPOINT" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $TREVIX_API_KEY" \\\n  -H "X-Trevix-Project-Key: $TREVIX_API_KEY" \\\n  -d '{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"${serviceName}"}},{"key":"deployment.environment","value":{"stringValue":"${environment}"}}]},"scopeSpans":[{"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","name":"GET /quickstart","kind":2,"durationMs":50,"attributes":[{"key":"http.request.method","value":{"stringValue":"GET"}},{"key":"http.route","value":{"stringValue":"/quickstart"}},{"key":"http.response.status_code","value":{"intValue":200}}]}]}]}]}'`,
+  };
+  const activeCode =
+    tab === "curl" ? snippets.curl.replace(/\\\n\s*/g, " ") : snippets[tab];
+
+  useEffect(() => {
+    if (open) {
+      setTab("node");
+      setCopied(false);
+    }
+  }, [open, projectSlug, environment]);
+
+  const copyCode = async () => {
+    try {
+      await copyText(activeCode);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      toast.error("Could not copy. Select the snippet and copy it manually.");
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="connect-dialog" showCloseButton>
+        <DialogHeader className="connect-dialog__header">
+          <Kicker>Quickstart / {projectSlug} / {environment}</Kicker>
+          <DialogTitle>Connect Your App</DialogTitle>
+          <DialogDescription>
+            Send a trace to this project and environment. The ingestion key is
+            scoped to the environment selected in the dashboard.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="connect-dialog__settings">
+          <label>
+            Project
+            <code>{projectSlug}</code>
+          </label>
+          <label>
+            Environment
+            <code>{environment}</code>
+          </label>
+          <label className="connect-dialog__endpoint">
+            OTLP trace endpoint
+            <code>{traceEndpoint}</code>
+          </label>
+          <label className="connect-dialog__key">
+            API key
+            <code>{apiKey || "â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢ (set TREVIX_API_KEY)"}</code>
+          </label>
+        </div>
+        <div className="connect-dialog__tabs" role="tablist" aria-label="Connection examples">
+          <button
+            role="tab"
+            aria-selected={tab === "node"}
+            className={tab === "node" ? "is-selected" : ""}
+            onClick={() => { setTab("node"); setCopied(false); }}
+          >
+            Node.js / TypeScript
+          </button>
+          <button
+            role="tab"
+            aria-selected={tab === "collector"}
+            className={tab === "collector" ? "is-selected" : ""}
+            onClick={() => { setTab("collector"); setCopied(false); }}
+          >
+            OTel Collector YAML
+          </button>
+          <button
+            role="tab"
+            aria-selected={tab === "curl"}
+            className={tab === "curl" ? "is-selected" : ""}
+            onClick={() => { setTab("curl"); setCopied(false); }}
+          >
+            1-Line curl test
+          </button>
+        </div>
+        <div className="connect-dialog__code-wrap">
+          <pre className="connect-dialog__code"><code>{activeCode}</code></pre>
+          <button className="connect-dialog__copy" onClick={copyCode}>
+            {copied ? <Check /> : <Copy />}
+            {copied ? "Copied!" : "Copy"}
+          </button>
+        </div>
+        <p className="connect-dialog__note">
+          Set <code>TREVIX_OTLP_ENDPOINT</code> to the endpoint above and
+          <code> TREVIX_API_KEY</code> to a key from this environment. Both
+          authentication headers are included for compatibility with the
+          current OTLP route.
+        </p>
+        {apiKey && (
+          <button
+            className="connect-dialog__copy-key"
+            onClick={async () => {
+              try {
+                await copyText(apiKey);
+                toast.success("One-time API key copied.");
+              } catch {
+                toast.error("Could not copy this key.");
+              }
+            }}
+          >
+            <Copy /> Copy the new API key
+          </button>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function Shell({
   children,
   project,
+  projectSlug,
   environment,
   projectOptions,
   onProjectChange,
   onEnvironmentChange,
+  onConnect,
 }: {
   children: React.ReactNode;
   project: string;
+  projectSlug: string;
   environment: string;
   projectOptions: Array<{ name: string; slug: string }>;
   onProjectChange: (value: string) => void;
   onEnvironmentChange: (value: string) => void;
+  onConnect: () => void;
 }) {
   const [location, navigate] = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const ingestionQuery = trpc.trevix.traces.list.useQuery(
+    {
+      projectSlug,
+      environment: environment as "development" | "staging" | "production",
+    },
+    { refetchInterval: 15000 }
+  );
+  const latestTrace = ingestionQuery.data?.[0];
+  const ageMs = latestTrace
+    ? Math.max(0, Date.now() - new Date(latestTrace.capturedAt).getTime())
+    : undefined;
+  const isReceiving = ageMs !== undefined && ageMs <= 5 * 60_000;
+  const ingestionLabel = !latestTrace
+    ? "Waiting for first trace"
+    : `${isReceiving ? "Receiving" : "Idle"} · last span ${relativeTime(latestTrace.capturedAt)} ago`;
   const currentLabel =
     [...navItems, ...manageItems].find(item => item.href === location)?.label ??
     "Overview";
@@ -282,6 +484,9 @@ function Shell({
             </div>
           </div>
           <div className="topbar__actions">
+            <Button className="connect-app-button" onClick={onConnect}>
+              <Activity /> Connect Your App
+            </Button>
             <button
               className="command-button"
               onClick={() =>
@@ -291,7 +496,7 @@ function Shell({
               }
             >
               <Command /> <span>Quick find</span>
-              <kbd>⌘ K</kbd>
+              <kbd>âŒ˜ K</kbd>
             </button>
             <button
               className="icon-button"
@@ -339,6 +544,33 @@ function Shell({
             </label>
           </div>
           <div className="contextbar__right">
+            <button
+              className={cn(
+                "ingestion-status",
+                !latestTrace && "ingestion-status--waiting",
+                latestTrace && isReceiving && "ingestion-status--receiving",
+                latestTrace && !isReceiving && "ingestion-status--idle"
+              )}
+              title={`Ingestion status for ${projectSlug} / ${environment}`}
+              onClick={() => {
+                if (!latestTrace) {
+                  onConnect();
+                  return;
+                }
+                const query = new URLSearchParams({
+                  project: projectSlug,
+                  env: environment,
+                  trace: latestTrace.id,
+                });
+                navigate(`/traces?${query.toString()}`);
+              }}
+            >
+              <i />
+              <span>{ingestionLabel}</span>
+              {latestTrace?.deploymentTag === "trevix-sample" && (
+                <em>sample</em>
+              )}
+            </button>
             <LiveDot />
             <button
               className="refresh-button"
@@ -368,7 +600,7 @@ function Shell({
             >
               <span /> Systems operational
             </button>
-            <span>© 2026 Trevix</span>
+            <span>Â© 2026 Trevix</span>
           </div>
         </footer>
       </main>
@@ -436,22 +668,22 @@ function Overview({
         },
         p95: {
           value: `${snapshot.p95}ms`,
-          delta: "−18.7%",
+          delta: "âˆ’18.7%",
           note: "healthy target < 500ms",
         },
         errors: {
           value: `${(snapshot.errorRateBps / 100).toFixed(2)}%`,
-          delta: "−0.08%",
+          delta: "âˆ’0.08%",
           note: "5xx + 4xx combined",
         },
       }
     : useDemoMetrics
       ? metricSummary
       : {
-          requests: { value: "—", delta: "", note: "No snapshots yet" },
-          rps: { value: "—", delta: "", note: "requests / second" },
-          p95: { value: "—", delta: "", note: "waiting for telemetry" },
-          errors: { value: "—", delta: "", note: "5xx + 4xx combined" },
+          requests: { value: "â€”", delta: "", note: "No snapshots yet" },
+          rps: { value: "â€”", delta: "", note: "requests / second" },
+          p95: { value: "â€”", delta: "", note: "waiting for telemetry" },
+          errors: { value: "â€”", delta: "", note: "5xx + 4xx combined" },
         };
   const chartRows = overviewQuery.data?.trend?.length
     ? overviewQuery.data.trend.map((row: any) => ({
@@ -722,7 +954,7 @@ function Overview({
                 <span
                   className={cn(
                     "endpoint-change",
-                    endpoint.change.startsWith("−")
+                    endpoint.change.startsWith("âˆ’")
                       ? "endpoint-change--good"
                       : ""
                   )}
@@ -756,7 +988,7 @@ function Overview({
                 <div>
                   <strong>{issue.title}</strong>
                   <span>
-                    <code>{issue.endpoint}</code> · {issue.age}
+                    <code>{issue.endpoint}</code> Â· {issue.age}
                   </span>
                 </div>
                 <ChevronRight />
@@ -852,6 +1084,10 @@ function TelemetryView({
   const alertRulesQuery = trpc.trevix.alertRules.list.useQuery(scope, {
     refetchInterval: 10000,
   });
+  const alertDeliveriesQuery = trpc.trevix.alertDeliveries.list.useQuery(
+    scope,
+    { refetchInterval: 5000 }
+  );
   const updateAlertRuleMutation = trpc.trevix.alertRules.update.useMutation({
     onSuccess: () => alertRulesQuery.refetch(),
   });
@@ -862,6 +1098,37 @@ function TelemetryView({
   const verificationRows = verificationQuery.data ?? [];
   const endpointMetrics = endpointMetricsQuery.data ?? [];
   const alertRuleRows = alertRulesQuery.data ?? [];
+  const alertDeliveryRows = alertDeliveriesQuery.data ?? [];
+  const metricLineage: Array<{
+    endpoint: string;
+    type: string;
+    metric?: EndpointMetric;
+  }> = endpointMetrics
+    .filter(metric => metric.bottleneck !== "Healthy")
+    .map(metric => ({
+      endpoint: metric.endpoint,
+      type: metric.bottleneck,
+      metric,
+    }));
+  const issueLineage = issueRows
+    .filter(issue =>
+      [
+        "N+1 query",
+        "Slow endpoint",
+        "Error spike",
+        "Latency regression",
+        "Blocking I/O",
+        "High-latency middleware",
+      ].includes(issue.type)
+    )
+    .filter(
+      issue => !metricLineage.some(item => item.endpoint === issue.endpoint)
+    )
+    .map(issue => ({
+      endpoint: issue.endpoint,
+      type: issue.type,
+      metric: undefined,
+    }));
   const stages = [
     {
       id: "capture",
@@ -1138,6 +1405,16 @@ function TelemetryView({
         </section>
       </div>
       <EndpointOptimizationPanel metrics={endpointMetrics} />
+      {metricLineage.concat(issueLineage).map(item => (
+        <BottleneckLineageStrip
+          key={`${item.endpoint}-${item.type}`}
+          endpoint={item.endpoint}
+          signalType={item.type}
+          metric={item.metric}
+          rules={alertRuleRows}
+          deliveries={alertDeliveryRows}
+        />
+      ))}
       <section className="panel telemetry-lifecycle">
         <SectionHeading
           eyebrow="Bottleneck lifecycle"
@@ -1209,6 +1486,135 @@ type EndpointMetric = {
     risk: string;
   };
 };
+
+function alertTypeForSignal(signalType: string) {
+  return (
+    {
+      "N+1 query": "n_plus_one",
+      "Slow endpoint": "slow_endpoint",
+      "Error spike": "error_spike",
+      "Latency regression": "regression",
+      "Blocking I/O": "blocking_io",
+      "High-latency middleware": "middleware_latency",
+    } as Record<string, string>
+  )[signalType];
+}
+
+function BottleneckLineageStrip({
+  endpoint,
+  signalType,
+  metric,
+  rules,
+  deliveries,
+}: {
+  endpoint: string;
+  signalType: string;
+  metric?: EndpointMetric;
+  rules: Array<{
+    id: string;
+    name: string;
+    ruleType: string;
+    windowMinutes: number;
+    enabled: number;
+    active?: number;
+    lastTriggeredAt?: Date | null;
+  }>;
+  deliveries: Array<{
+    id: string;
+    alertRuleId: string;
+    channel?: string;
+    status: string;
+    attemptCount?: number;
+    responseStatus?: number | null;
+    responseMs?: number | null;
+  }>;
+}) {
+  const matchedRule = rules.find(
+    rule =>
+      rule.enabled === 1 && rule.ruleType === alertTypeForSignal(signalType)
+  );
+  const latestWebhook = matchedRule
+    ? deliveries.find(
+        delivery =>
+          delivery.alertRuleId === matchedRule.id &&
+          delivery.channel === "webhook"
+      )
+    : undefined;
+  let cooldownState = "No cooldown configured";
+  if (matchedRule) {
+    if (matchedRule.active === 1)
+      cooldownState = "Active; deduplicating until recovery";
+    else if (matchedRule.lastTriggeredAt) {
+      const elapsed =
+        Date.now() - new Date(matchedRule.lastTriggeredAt).getTime();
+      const remaining = matchedRule.windowMinutes * 60_000 - elapsed;
+      cooldownState =
+        remaining > 0
+          ? `Cooldown ${Math.ceil(remaining / 1000)}s remaining`
+          : "Cooldown clear";
+    } else cooldownState = `Ready; ${matchedRule.windowMinutes}m cooldown`;
+  }
+  const baselineReady = Boolean(metric && (metric.baselineSamples ?? 0) >= 5);
+  const delta = metric?.regressionPercent ?? 0;
+  return (
+    <section className="panel bottleneck-lineage">
+      <div className="bottleneck-lineage__heading">
+        <div>
+          <Kicker>Trace â†’ baseline â†’ webhook lineage</Kicker>
+          <h2>
+            {signalType} <code>{endpoint}</code>
+          </h2>
+        </div>
+      </div>
+      <div className="bottleneck-lineage__steps">
+        <article>
+          <span>01 / Signal</span>
+          <strong>{signalType}</strong>
+          <small>
+            {metric
+              ? `${metric.sampleCount} trace sample(s) Â· ${metric.errorRateBps / 100}% errors`
+              : "Issue is flagged; endpoint baseline data is not available yet."}
+          </small>
+        </article>
+        <article>
+          <span>02 / Baseline</span>
+          <strong>
+            {metric
+              ? `p95 ${metric.p95DurationMs}ms Â· p99 ${metric.p99DurationMs}ms`
+              : "Waiting for endpoint metrics"}
+          </strong>
+          <small>
+            {baselineReady
+              ? `7-day p95 ${metric?.baselineP95DurationMs}ms / p99 ${metric?.baselineP99DurationMs}ms Â· ${delta >= 0 ? "+" : ""}${delta}% Â· anomaly ${metric?.anomalyScore ?? 0}/100`
+              : `7-day baseline warming up (${metric?.baselineSamples ?? 0}/5 samples) Â· anomaly ${metric?.anomalyScore ?? 0}/100`}
+          </small>
+        </article>
+        <article>
+          <span>03 / Alert rule</span>
+          <strong>{matchedRule?.name ?? "No rule matched"}</strong>
+          <small>
+            {matchedRule
+              ? `${matchedRule.windowMinutes}m window Â· ${matchedRule.active ? "active" : "clear"}`
+              : "No enabled rule matches this signal type."}
+          </small>
+        </article>
+        <article>
+          <span>04 / Webhook delivery</span>
+          <strong>
+            {latestWebhook
+              ? `${latestWebhook.status}${latestWebhook.responseStatus ? ` Â· HTTP ${latestWebhook.responseStatus}` : ""}`
+              : "No webhook delivery yet"}
+          </strong>
+          <small>
+            {latestWebhook
+              ? `HMAC signed Â· ${latestWebhook.responseMs ?? "â€”"}ms Â· ${latestWebhook.attemptCount ?? 0} attempt(s) Â· ${cooldownState}`
+              : `HMAC signed when routed Â· ${cooldownState}`}
+          </small>
+        </article>
+      </div>
+    </section>
+  );
+}
 
 function EndpointOptimizationPanel({ metrics }: { metrics: EndpointMetric[] }) {
   return (
@@ -1550,7 +1956,7 @@ function IssuesView({
                 <div>
                   <strong>{issue.title}</strong>
                   <span>
-                    <code>{issue.endpoint}</code> · {issue.age}
+                    <code>{issue.endpoint}</code> Â· {issue.age}
                   </span>
                 </div>
               </div>
@@ -1561,7 +1967,7 @@ function IssuesView({
               <span className="owner-cell">
                 <span className="tiny-avatar">
                   {issue.owner === "Unassigned"
-                    ? "–"
+                    ? "â€“"
                     : issue.owner
                         .split(" ")
                         .map(part => part[0])
@@ -1710,7 +2116,7 @@ function IssueDrawer({
           <div className="confidence-row">
             <span>Confidence</span>
             <strong>
-              High · {report?.confidence ?? issue.confidence ?? 92}%
+              High Â· {report?.confidence ?? issue.confidence ?? 92}%
             </strong>
           </div>
           <ProgressBar value={report?.confidence ?? issue.confidence ?? 92} />
@@ -1830,23 +2236,48 @@ function EvidenceRow({
 function TracesView({
   projectSlug,
   environment,
+  onEnvironmentChange,
 }: {
   projectSlug: string;
   environment: string;
+  onEnvironmentChange: (environment: string) => void;
 }) {
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("trace")
+  );
   const [search, setSearch] = useState("");
   const scope = {
     projectSlug,
     environment: environment as "development" | "staging" | "production",
   };
-  useEffect(() => setSelectedId(null), [projectSlug, environment]);
+  useEffect(() => {
+    setSelectedId(new URLSearchParams(window.location.search).get("trace"));
+  }, [projectSlug, environment]);
   const tracesQuery = trpc.trevix.traces.list.useQuery(scope, {
     refetchInterval: 5000,
   });
   const dependenciesQuery = trpc.trevix.dependencies.list.useQuery(scope, {
     refetchInterval: 10000,
   });
+  const sampleTraceMutation = trpc.trevix.telemetry.useMutation({
+    onSuccess: result => {
+      if ("sample" in result && result.sample) {
+        onEnvironmentChange("development");
+        toast.success("Sample trace loaded in the development environment.");
+      }
+    },
+    onError: error => toast.error(error.message),
+  });
+  const loadSampleTrace = () =>
+    sampleTraceMutation.mutate({
+      apiKeyPrefix: `trevix-sample:${projectSlug}`,
+      environment: "development",
+      requests: 1,
+      rps: 1,
+      p95: 980,
+      p99: 1320,
+      errorRateBps: 0,
+    });
   const visibleTraces = (tracesQuery.data ?? []).filter(trace =>
     `${trace.id} ${trace.operationName} ${trace.statusCode}`
       .toLowerCase()
@@ -1865,9 +2296,42 @@ function TracesView({
     { ...scope, limit: 30, traceId: selected ?? undefined },
     { enabled: Boolean(selected), refetchInterval: 5000 }
   );
+  const endpointMetricsQuery = trpc.trevix.endpointMetrics.list.useQuery(scope, {
+    refetchInterval: 10000,
+  });
+  const alertRulesQuery = trpc.trevix.alertRules.list.useQuery(scope, {
+    refetchInterval: 10000,
+  });
+  const alertDeliveriesQuery = trpc.trevix.alertDeliveries.list.useQuery(scope, {
+    refetchInterval: 5000,
+  });
   const detail = detailQuery.data;
   const selectedTrace =
     detail?.trace ?? tracesQuery.data?.find(trace => trace.id === selected);
+  const requestedTraceId = new URLSearchParams(window.location.search).get(
+    "trace"
+  );
+  const requestedTraceMissing = Boolean(
+    requestedTraceId && detailQuery.isFetched && !detailQuery.data?.trace
+  );
+  const selectedMetric = endpointMetricsQuery.data?.find(
+    metric =>
+      metric.endpoint === selectedTrace?.endpoint &&
+      metric.bottleneck !== "Healthy"
+  );
+  const selectTrace = (traceId: string) => {
+    setSelectedId(traceId);
+    updateQueryString({ project: projectSlug, env: environment, trace: traceId });
+  };
+  useEffect(() => {
+    if (!selectedTrace) return;
+    if (requestedTraceId && requestedTraceId !== selectedTrace.id) return;
+    updateQueryString({
+      project: projectSlug,
+      env: environment,
+      trace: selectedTrace.id,
+    });
+  }, [selectedTrace?.id, projectSlug, environment]);
   return (
     <div className="page-content">
       <div className="page-header">
@@ -1916,13 +2380,13 @@ function TracesView({
                     "trace-list-row",
                     trace.id === selected && "is-selected"
                   )}
-                  onClick={() => setSelectedId(trace.id)}
+                  onClick={() => selectTrace(trace.id)}
                 >
                   <span className="trace-status-dot" />
                   <div>
                     <strong>{trace.operationName}</strong>
                     <span>
-                      {trace.id.slice(0, 12)} · {trace.spanCount} spans
+                      {trace.id.slice(0, 12)} Â· {trace.spanCount} spans
                     </span>
                   </div>
                   <b>{trace.durationMs}ms</b>
@@ -1935,13 +2399,19 @@ function TracesView({
                 detail="Connect an SDK and POST OTLP JSON to /api/ingest/otlp/v1/traces."
               />
             )}
+            {requestedTraceMissing && (
+              <div className="trace-link-note">
+                Trace <code>{requestedTraceId}</code> was not found in {environment};
+                it may have aged out under retention.
+              </div>
+            )}
           </div>
         </section>
         <section className="panel trace-detail-panel">
           <div className="trace-detail-header">
             <div>
               <Kicker>
-                Trace · {selectedTrace?.spanCount ?? 0} spans · persisted
+                Trace Â· {selectedTrace?.spanCount ?? 0} spans Â· persisted
               </Kicker>
               <h2>
                 <code>
@@ -1950,7 +2420,7 @@ function TracesView({
               </h2>
               <p>
                 {selectedTrace
-                  ? `${selectedTrace.id} · ${selectedTrace.statusCode} · ${selectedTrace.durationMs}ms`
+                  ? `${selectedTrace.id} Â· ${selectedTrace.statusCode} Â· ${selectedTrace.durationMs}ms`
                   : "Send a trace to populate this view."}
               </p>
             </div>
@@ -1965,12 +2435,27 @@ function TracesView({
                 aria-label="Copy trace ID"
                 onClick={() => {
                   if (selectedTrace) {
-                    navigator.clipboard?.writeText(selectedTrace.id);
-                    toast.success("Trace ID copied.");
+                    void copyText(selectedTrace.id)
+                      .then(() => toast.success("Trace ID copied."))
+                      .catch(() => toast.error("Could not copy trace ID."));
                   }
                 }}
               >
                 <Copy />
+              </button>
+              <button
+                className="outline-button trace-copy-link"
+                disabled={!selectedTrace}
+                onClick={() => {
+                  if (!selectedTrace) return;
+                  void copyText(
+                    traceDeepLink(projectSlug, environment, selectedTrace.id)
+                  )
+                    .then(() => toast.success("Trace link copied."))
+                    .catch(() => toast.error("Could not copy trace link."));
+                }}
+              >
+                <Link2 /> Copy link
               </button>
               <button
                 className="icon-button"
@@ -2038,7 +2523,7 @@ function TracesView({
                 }))}
               />
               <div className="trace-footer-note">
-                <InfoIcon /> Sensitive attributes masked · Captured from OTLP ·
+                <InfoIcon /> Sensitive attributes masked Â· Captured from OTLP Â·
                 Tenant-scoped
               </div>
               <div className="trace-correlation">
@@ -2082,12 +2567,23 @@ function TracesView({
                   </div>
                 </div>
               </div>
+              {selectedMetric && (
+                <BottleneckLineageStrip
+                  endpoint={selectedMetric.endpoint}
+                  signalType={selectedMetric.bottleneck}
+                  metric={selectedMetric}
+                  rules={alertRulesQuery.data ?? []}
+                  deliveries={alertDeliveriesQuery.data ?? []}
+                />
+              )}
             </>
           ) : (
             <div className="empty-detail">
               <EmptyState
-                title="Select a persisted trace"
-                detail="Trace details and masked span attributes will appear here."
+                title={requestedTraceMissing ? "Trace link unavailable" : "Select a persisted trace"}
+                detail={requestedTraceMissing
+                  ? `The requested trace is not available in ${environment} or has expired under its retention policy.`
+                  : "Trace details and masked span attributes will appear here."}
               />
             </div>
           )}
@@ -2099,10 +2595,27 @@ function TracesView({
           title="Dependency map"
           detail="Observed upstream and downstream calls from parent and child spans."
         />
+        <div className="dependency-map__sample-action">
+          <span>
+            {environment === "development"
+              ? "Sample data stays in development and skips alert evaluation."
+              : "The demo trace loads into development to keep production data clean."}
+          </span>
+          <Button
+            className="outline-button"
+            disabled={sampleTraceMutation.isPending}
+            onClick={loadSampleTrace}
+          >
+            <Play />
+            {sampleTraceMutation.isPending
+              ? "Loading sample trace"
+              : "Load Sample Multi-Service Trace"}
+          </Button>
+        </div>
         {(dependenciesQuery.data?.edges.length ?? 0) === 0 ? (
           <EmptyState
             title="No cross-service edges yet"
-            detail="Add service.name attributes to spans in multiple services to map their calls."
+            detail="No multi-service traces have arrived yet. Load a tagged sample to see connected services, latency, and error rates."
           />
         ) : (
           <div className="dependency-edge-list">
@@ -2243,7 +2756,7 @@ function RecommendationsView({
       <div className="recommendation-summary">
         <div>
           <span>Potential p95 reduction</span>
-          <strong>−48%</strong>
+          <strong>âˆ’48%</strong>
           <small>if top 2 actions land</small>
         </div>
         <div>
@@ -2356,7 +2869,7 @@ function VerificationView({
   const [running, setRunning] = useState(false);
   const [ran, setRan] = useState(false);
   const [endpoint, setEndpoint] = useState("/v1/checkout/confirm");
-  const [loadProfile, setLoadProfile] = useState("50 VUs · 3 min");
+  const [loadProfile, setLoadProfile] = useState("50 VUs Â· 3 min");
   const [script, setScript] = useState("checkout-smoke.js");
   const run = () => {
     setRunning(true);
@@ -2444,9 +2957,9 @@ function VerificationView({
               value={loadProfile}
               onChange={event => setLoadProfile(event.target.value)}
             >
-              <option>50 VUs · 3 min</option>
-              <option>25 VUs · 1 min</option>
-              <option>100 VUs · 5 min</option>
+              <option>50 VUs Â· 3 min</option>
+              <option>25 VUs Â· 1 min</option>
+              <option>100 VUs Â· 5 min</option>
             </select>
           </div>
           <div>
@@ -2472,7 +2985,7 @@ function VerificationView({
             <div>
               <span>p50 latency</span>
               <strong>
-                238ms <em>−54%</em>
+                238ms <em>âˆ’54%</em>
               </strong>
               <div className="comparison-bars">
                 <i style={{ width: "74%" }} />
@@ -2485,7 +2998,7 @@ function VerificationView({
             <div>
               <span>p95 latency</span>
               <strong>
-                712ms <em>−61%</em>
+                712ms <em>âˆ’61%</em>
               </strong>
               <div className="comparison-bars">
                 <i style={{ width: "88%" }} />
@@ -2498,7 +3011,7 @@ function VerificationView({
             <div>
               <span>Error rate</span>
               <strong>
-                0.18% <em>−0.24pp</em>
+                0.18% <em>âˆ’0.24pp</em>
               </strong>
               <div className="comparison-bars">
                 <i className="bar-rust" style={{ width: "52%" }} />
@@ -2512,7 +3025,7 @@ function VerificationView({
             <div>
               <span>DB queries / req</span>
               <strong>
-                4 <em>−91%</em>
+                4 <em>âˆ’91%</em>
               </strong>
               <div className="comparison-bars">
                 <i className="bar-violet" style={{ width: "91%" }} />
@@ -2562,13 +3075,13 @@ function VerificationView({
                   key={runItem.id}
                   className="run-row"
                   onClick={() =>
-                    toast.info(`${runItem.script} · ${runItem.status}`)
+                    toast.info(`${runItem.script} Â· ${runItem.status}`)
                   }
                 >
                   <div>
                     <strong>{runItem.endpoint}</strong>
                     <span>
-                      {runItem.created} · {runItem.script}
+                      {runItem.created} Â· {runItem.script}
                     </span>
                   </div>
                   <span>
@@ -2746,7 +3259,7 @@ function FixLabView({
             is recorded.
           </p>
           <div className="fix-lab-safety">
-            <ShieldCheck /> Human-controlled · tenant-safe · no automatic
+            <ShieldCheck /> Human-controlled Â· tenant-safe Â· no automatic
             production mutation
           </div>
         </div>
@@ -2781,7 +3294,7 @@ function FixLabView({
             >
               <option value="" disabled>
                 {issuesApi.isLoading
-                  ? "Scanning telemetry…"
+                  ? "Scanning telemetryâ€¦"
                   : "No open bottleneck"}
               </option>
               {issueRows.map(issue => (
@@ -2796,7 +3309,7 @@ function FixLabView({
               <SeverityPill severity={selectedIssue.severity} />
               <strong>{selectedIssue.endpoint}</strong>
               <span>
-                {selectedIssue.evidence} · {selectedIssue.impact}
+                {selectedIssue.evidence} Â· {selectedIssue.impact}
               </span>
               <div>
                 <Kicker>PROPOSED FIX</Kicker>
@@ -2866,7 +3379,7 @@ function FixLabView({
               <strong>{latestVerification?.status ?? "Awaiting run"}</strong>
               <span>
                 {latestVerification
-                  ? `${latestVerification.delta} · ${latestVerification.endpoint}`
+                  ? `${latestVerification.delta} Â· ${latestVerification.endpoint}`
                   : "Run the sequence to create a persisted comparison."}
               </span>
             </div>
@@ -2923,7 +3436,7 @@ function ProjectsView({ environment }: { environment: string }) {
     if (name)
       createMutation.mutate({
         name,
-        framework: "Node.js · Fastify",
+        framework: "Node.js Â· Fastify",
         environment: environment as "development" | "staging" | "production",
       });
   };
@@ -3041,7 +3554,7 @@ function ProjectsView({ environment }: { environment: string }) {
             <p>
               <span className="code-dim">TREVIX_API_KEY=</span>
               <span className="code-secret">
-                Create or rotate a key in Settings → API keys
+                Create or rotate a key in Settings â†’ API keys
               </span>
             </p>
             <p>
@@ -3052,7 +3565,7 @@ function ProjectsView({ environment }: { environment: string }) {
           {createdApiKey && (
             <div className="one-time-secret">
               <div>
-                <Kicker>New project key · shown once</Kicker>
+                <Kicker>New project key Â· shown once</Kicker>
                 <code>{createdApiKey}</code>
               </div>
               <button
@@ -3232,15 +3745,20 @@ function SettingsView() {
 function EnvironmentSettingsView({
   projectSlug,
   environment,
+  onOpenQuickstart,
 }: {
   projectSlug: string;
   environment: string;
+  onOpenQuickstart: (apiKey?: string) => void;
 }) {
   const [tab, setTab] = useState("API keys");
   const [name, setName] = useState(environment + " telemetry key");
   const [hookName, setHookName] = useState("Trevix alerts");
   const [hookUrl, setHookUrl] = useState("");
   const [secret, setSecret] = useState("");
+  const [secretKind, setSecretKind] = useState<"api-key" | "webhook" | null>(
+    null
+  );
   const scope = {
     projectSlug,
     environment: environment as "development" | "staging" | "production",
@@ -3271,6 +3789,7 @@ function EnvironmentSettingsView({
   const createKey = trpc.trevix.projects.keys.create.useMutation({
     onSuccess: result => {
       setSecret(result.apiKey);
+      setSecretKind("api-key");
       keys.refetch();
       toast.success("Key created. Copy it now; Trevix will not show it again.");
     },
@@ -3278,6 +3797,7 @@ function EnvironmentSettingsView({
   const rotateKey = trpc.trevix.projects.keys.rotate.useMutation({
     onSuccess: result => {
       setSecret(result.apiKey);
+      setSecretKind("api-key");
       keys.refetch();
       toast.success("Rotated with a 15 minute overlap.");
     },
@@ -3288,6 +3808,7 @@ function EnvironmentSettingsView({
   const createWebhook = trpc.trevix.webhooks.create.useMutation({
     onSuccess: result => {
       setSecret(result.signingSecret);
+      setSecretKind("webhook");
       setHookUrl("");
       webhooks.refetch();
       toast.success(
@@ -3350,6 +3871,19 @@ function EnvironmentSettingsView({
                 title="Environment scoped keys"
                 detail="Only key hashes are stored. New raw keys appear once; rotation keeps the old key valid for 15 minutes."
               />
+              <div className="settings-section__quickstart">
+                <span>Paste the endpoint and scoped key into your SDK config.</span>
+                <Button
+                  className="outline-button"
+                  onClick={() =>
+                    onOpenQuickstart(
+                      secretKind === "api-key" ? secret || undefined : undefined
+                    )
+                  }
+                >
+                  <Activity /> Connect Your App
+                </Button>
+              </div>
               <div className="settings-fields">
                 <label>
                   Key label
@@ -3394,17 +3928,17 @@ function EnvironmentSettingsView({
                         <div>
                           <strong>{key.name}</strong>
                           <span>
-                            <code>{key.keyPrefix}••••</code> · v{key.version} ·{" "}
+                            <code>{key.keyPrefix}â€¢â€¢â€¢â€¢</code> Â· v{key.version} Â·{" "}
                             {key.environment}
                           </span>
                           <small>
-                            {key.usageCount.toLocaleString()} requests · last
+                            {key.usageCount.toLocaleString()} requests Â· last
                             used{" "}
                             {key.lastUsedAt
                               ? new Date(key.lastUsedAt).toLocaleString()
                               : "never"}
                             {key.validUntil
-                              ? " · overlap ends " +
+                              ? " Â· overlap ends " +
                                 new Date(key.validUntil).toLocaleString()
                               : ""}
                           </small>
@@ -3490,7 +4024,7 @@ function EnvironmentSettingsView({
                 {secret && (
                   <div className="one-time-secret">
                     <div>
-                      <Kicker>Signing secret · one time</Kicker>
+                      <Kicker>Signing secret Â· one time</Kicker>
                       <code>{secret}</code>
                       <p>
                         Verify X-Trevix-Signature with HMAC-SHA256 over
@@ -3520,7 +4054,7 @@ function EnvironmentSettingsView({
                             <strong>{hook.name}</strong>
                             <span>{hook.url}</span>
                             <small>
-                              {hook.environment} · signing secret stored as
+                              {hook.environment} Â· signing secret stored as
                               SHA-256 hash
                             </small>
                           </div>
@@ -3579,17 +4113,34 @@ function EnvironmentSettingsView({
                           <Activity />
                           <div>
                             <strong>
-                              {delivery.eventType} · {delivery.channel}
+                              {delivery.eventType} Â· {delivery.channel}
                             </strong>
                             <span>{delivery.id}</span>
                             <small>
-                              {delivery.attemptCount} attempts · HTTP{" "}
-                              {delivery.responseStatus ?? "—"} ·{" "}
-                              {delivery.responseMs ?? "—"}ms{" "}
+                              {delivery.attemptCount} attempts Â· HTTP{" "}
+                              {delivery.responseStatus ?? "â€”"} Â·{" "}
+                              {delivery.responseMs ?? "â€”"}ms{" "}
                               {delivery.errorMessage
-                                ? "· " + delivery.errorMessage
+                                ? "Â· " + delivery.errorMessage
                                 : ""}
                             </small>
+                            {(() => {
+                              try {
+                                const traceUrl = JSON.parse(
+                                  delivery.payloadJson || "{}"
+                                ).traceUrl;
+                                return typeof traceUrl === "string" ? (
+                                  <a
+                                    className="delivery-trace-link"
+                                    href={traceUrl}
+                                  >
+                                    Open correlated trace <ArrowUpRight />
+                                  </a>
+                                ) : null;
+                              } catch {
+                                return null;
+                              }
+                            })()}
                           </div>
                         </div>
                         <StatusPill
@@ -3622,7 +4173,7 @@ function EnvironmentSettingsView({
               />
               <div className="settings-fields">
                 <label>
-                  Traces · days
+                  Traces Â· days
                   <input
                     type="number"
                     min={1}
@@ -3637,7 +4188,7 @@ function EnvironmentSettingsView({
                   />
                 </label>
                 <label>
-                  Metrics · days
+                  Metrics Â· days
                   <input
                     type="number"
                     min={1}
@@ -3652,7 +4203,7 @@ function EnvironmentSettingsView({
                   />
                 </label>
                 <label>
-                  Logs · days
+                  Logs Â· days
                   <input
                     type="number"
                     min={1}
@@ -3737,14 +4288,33 @@ function ToggleRow({
 }
 
 export default function Home() {
-  const [location] = useLocation();
-  const [project, setProject] = useState(projects[0].name);
+  const [location, navigate] = useLocation();
+  const [project, setProject] = useState(() => {
+    const requestedProject = new URLSearchParams(window.location.search).get(
+      "project"
+    );
+    return (
+      projects.find(item => item.slug === requestedProject)?.name ??
+      projects[0].name
+    );
+  });
   const [environment, setEnvironment] = useState(() => {
+    const requestedEnvironment = new URLSearchParams(
+      window.location.search
+    ).get("env");
+    if (
+      requestedEnvironment === "development" ||
+      requestedEnvironment === "staging" ||
+      requestedEnvironment === "production"
+    )
+      return requestedEnvironment;
     const saved = window.localStorage.getItem("trevix.environment");
     return saved === "development" || saved === "staging"
       ? saved
       : "production";
   });
+  const [quickstartOpen, setQuickstartOpen] = useState(false);
+  const [quickstartApiKey, setQuickstartApiKey] = useState("");
   const projectsQuery = trpc.trevix.projects.list.useQuery(undefined, {
     refetchInterval: 5000,
   });
@@ -3752,10 +4322,34 @@ export default function Home() {
     projectsQuery.data?.find(item => item.name === project)?.slug ??
     "atlas-api";
   const [selectedIssue, setSelectedIssue] = useState<string | null>(null);
+  const openQuickstart = (apiKey?: string) => {
+    setQuickstartApiKey(apiKey ?? "");
+    setQuickstartOpen(true);
+  };
+  const changeEnvironment = (nextEnvironment: string) => {
+    setEnvironment(nextEnvironment);
+    updateQueryString({ env: nextEnvironment, trace: null });
+  };
+  const changeProject = (nextProject: string) => {
+    const nextSlug =
+      projectsQuery.data?.find(item => item.name === nextProject)?.slug ??
+      projects.find(item => item.name === nextProject)?.slug ??
+      "atlas-api";
+    setProject(nextProject);
+    updateQueryString({ project: nextSlug, trace: null });
+  };
   useEffect(() => {
     window.localStorage.setItem("trevix.environment", environment);
+    updateQueryString({ environment: null, env: environment, project: projectSlug });
     setSelectedIssue(null);
   }, [environment, projectSlug]);
+  useEffect(() => {
+    if (
+      new URLSearchParams(window.location.search).has("trace") &&
+      location !== "/traces"
+    )
+      navigate(`/traces${window.location.search}`);
+  }, [location, navigate]);
   let page: React.ReactNode;
   if (location === "/telemetry")
     page = (
@@ -3772,7 +4366,13 @@ export default function Home() {
       />
     );
   else if (location === "/traces")
-    page = <TracesView projectSlug={projectSlug} environment={environment} />;
+    page = (
+      <TracesView
+        projectSlug={projectSlug}
+        environment={environment}
+        onEnvironmentChange={changeEnvironment}
+      />
+    );
   else if (location === "/recommendations")
     page = (
       <RecommendationsView
@@ -3791,6 +4391,7 @@ export default function Home() {
       <EnvironmentSettingsView
         projectSlug={projectSlug}
         environment={environment}
+        onOpenQuickstart={openQuickstart}
       />
     );
   else
@@ -3804,6 +4405,7 @@ export default function Home() {
   return (
     <Shell
       project={project}
+      projectSlug={projectSlug}
       environment={environment}
       projectOptions={
         projectsQuery.data?.map(item => ({
@@ -3811,8 +4413,9 @@ export default function Home() {
           slug: item.slug,
         })) ?? projects
       }
-      onProjectChange={setProject}
-      onEnvironmentChange={setEnvironment}
+      onProjectChange={changeProject}
+      onEnvironmentChange={changeEnvironment}
+      onConnect={() => openQuickstart()}
     >
       {page}
       {selectedIssue && (
@@ -3823,6 +4426,13 @@ export default function Home() {
           onClose={() => setSelectedIssue(null)}
         />
       )}
+      <ConnectAppDialog
+        open={quickstartOpen}
+        onOpenChange={setQuickstartOpen}
+        projectSlug={projectSlug}
+        environment={environment}
+        apiKey={quickstartApiKey || undefined}
+      />
     </Shell>
   );
 }

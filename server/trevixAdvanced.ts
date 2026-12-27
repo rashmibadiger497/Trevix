@@ -122,8 +122,17 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
   const db = await getDb();
   if (!db) {
     const result = ingestMemoryOtlpTraces(apiKey, parsedPayload);
+    const traceId = parsedPayload.resourceSpans
+      ?.flatMap(resource => resource.scopeSpans ?? [])
+      .flatMap(scope => scope.spans ?? [])
+      .find(span => span.traceId)?.traceId;
+    const projectSlug = memoryStore.projects.find(
+      project => project.id === result.projectId
+    )?.slug;
     await evaluateAlertRules(result.projectId, {
       environment: result.environment,
+      projectSlug,
+      traceId: traceId ? String(traceId) : undefined,
       durationMs: result.maxDurationMs,
       nPlusOneCount: result.maxNPlusOneCount,
       errorRatePercent: result.maxErrorRatePercent,
@@ -503,6 +512,8 @@ export async function ingestOtlpTraces(apiKey: string, payload: OtlpInput) {
 
   await evaluateAlertRules(project.id, {
     environment,
+    projectSlug: project.slug,
+    traceId: byTrace.keys().next().value,
     durationMs: maxDurationMs,
     nPlusOneCount: maxNPlusOneCount,
     errorRatePercent: maxErrorRatePercent,
@@ -837,9 +848,12 @@ export async function listTraces(slug: string, environment?: string) {
     environment ?? project?.environment ?? "production";
   return cachedTraceRead(`list:${slug}:${selectedEnvironment}`, async () => {
     const db = await getDb();
-    if (!db) return listMemoryTraces(slug, selectedEnvironment);
+    if (!db)
+      return listMemoryTraces(slug, selectedEnvironment).filter(
+        trace => trace.deploymentTag !== "trevix-sample-baseline"
+      );
     if (!project) return [];
-    return db
+    const rows = await db
       .select()
       .from(traces)
       .where(
@@ -850,6 +864,7 @@ export async function listTraces(slug: string, environment?: string) {
       )
       .orderBy(desc(traces.capturedAt))
       .limit(100);
+    return rows.filter(row => row.deploymentTag !== "trevix-sample-baseline");
   });
 }
 export async function getTrace(

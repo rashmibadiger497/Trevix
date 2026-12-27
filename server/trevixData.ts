@@ -12,6 +12,7 @@ import {
   projectWebhooks,
   recommendations,
   retentionPolicies,
+  spans,
   telemetryLogs,
   telemetryMetrics,
   telemetrySnapshots,
@@ -871,6 +872,265 @@ export async function revokeProjectApiKey(slug: string, id: string) {
   );
 }
 
+const SAMPLE_TRACE_TAG = "trevix-sample";
+const SAMPLE_BASELINE_TAG = "trevix-sample-baseline";
+
+export async function loadSampleMultiServiceTrace(projectSlug: string) {
+  const db = await getDb();
+  const project = db
+    ? await getProjectBySlug(projectSlug)
+    : getMemoryProjectBySlug(projectSlug);
+  if (!project) throw new Error("Project not found");
+
+  const environment = "development";
+  const existingTrace = db
+    ? (
+        await db
+          .select()
+          .from(traces)
+          .where(
+            and(
+              eq(traces.projectId, project.id),
+              eq(traces.environment, environment),
+              eq(traces.deploymentTag, SAMPLE_TRACE_TAG)
+            )
+          )
+          .orderBy(desc(traces.capturedAt))
+          .limit(1)
+      )[0]
+    : memoryStore.traces.find(
+        trace =>
+          trace.projectId === project.id &&
+          trace.environment === environment &&
+          trace.deploymentTag === SAMPLE_TRACE_TAG
+      );
+
+  const baselineRows = db
+    ? await db
+        .select({ id: traces.id })
+        .from(traces)
+        .where(
+          and(
+            eq(traces.projectId, project.id),
+            eq(traces.environment, environment),
+            eq(traces.deploymentTag, SAMPLE_BASELINE_TAG)
+          )
+        )
+        .limit(5)
+    : memoryStore.traces.filter(
+        trace =>
+          trace.projectId === project.id &&
+          trace.environment === environment &&
+          trace.deploymentTag === SAMPLE_BASELINE_TAG
+      );
+  const baselineDurations = [390, 410, 420, 435, 450];
+  const missingBaselineRows = baselineDurations
+    .slice(baselineRows.length)
+    .map((durationMs, index) => {
+      const capturedAt = new Date(
+        Date.now() - (index + baselineRows.length + 1) * 60 * 60_000
+      );
+      return {
+        id: randomBytes(16).toString("hex"),
+        projectId: project.id,
+        environment,
+        deploymentTag: SAMPLE_BASELINE_TAG,
+        serviceName: "api-gateway",
+        operationName: "POST /api/orders/checkout baseline",
+        endpoint: "POST /api/orders/checkout",
+        durationMs,
+        statusCode: 200,
+        spanCount: 3,
+        capturedAt,
+      };
+    });
+  if (missingBaselineRows.length) {
+    if (db) await db.insert(traces).values(missingBaselineRows);
+    else memoryStore.traces.unshift(...missingBaselineRows);
+  }
+
+  const traceId = existingTrace?.id ?? randomBytes(16).toString("hex");
+  if (!existingTrace) {
+    const ids = Array.from({ length: 15 }, () =>
+      randomBytes(8).toString("hex")
+    );
+    const [gatewayId, orderId, ...childIds] = ids;
+    const now = new Date();
+    const baggage = "trevix.sample=true,workflow=checkout,tenant=demo";
+    const sharedAttributes = {
+      "trevix.sample": true,
+      "deployment.tag": SAMPLE_TRACE_TAG,
+      baggage,
+    };
+    const spanRows = [
+      {
+        id: `${traceId}:${gatewayId}`,
+        traceId,
+        projectId: project.id,
+        environment,
+        parentSpanId: null,
+        serviceName: "api-gateway",
+        name: "POST /api/orders/checkout",
+        kind: "application" as const,
+        startOffsetMs: 0,
+        durationMs: 980,
+        statusCode: 500,
+        attributes: {
+          ...sharedAttributes,
+          traceparent: `00-${traceId}-${gatewayId}-01`,
+          "http.request.method": "POST",
+          "http.route": "/api/orders/checkout",
+          "http.response.status_code": 500,
+        },
+      },
+      {
+        id: `${traceId}:${orderId}`,
+        traceId,
+        projectId: project.id,
+        environment,
+        parentSpanId: gatewayId,
+        serviceName: "orders-service",
+        name: "orders.checkout",
+        kind: "application" as const,
+        startOffsetMs: 8,
+        durationMs: 950,
+        statusCode: 500,
+        attributes: {
+          ...sharedAttributes,
+          traceparent: `00-${traceId}-${orderId}-01`,
+          "http.route": "/api/orders/checkout",
+        },
+      },
+      ...childIds.slice(0, 12).map((spanId, index) => ({
+        id: `${traceId}:${spanId}`,
+        traceId,
+        projectId: project.id,
+        environment,
+        parentSpanId: orderId,
+        serviceName: "payments-db",
+        name: "SELECT order_items WHERE order_id = ?",
+        kind: "database" as const,
+        startOffsetMs: 70 + index * 32,
+        durationMs: 32,
+        statusCode: 200,
+        attributes: {
+          ...sharedAttributes,
+          traceparent: `00-${traceId}-${spanId}-01`,
+          "db.system": "postgresql",
+          "db.operation.name": "SELECT",
+          "db.collection.name": "order_items",
+          "db.query.summary": "SELECT order_items WHERE order_id = ?",
+        },
+      })),
+      {
+        id: `${traceId}:${childIds[12]}`,
+        traceId,
+        projectId: project.id,
+        environment,
+        parentSpanId: orderId,
+        serviceName: "payments-db",
+        name: "POST /payments/charge",
+        kind: "external" as const,
+        startOffsetMs: 520,
+        durationMs: 420,
+        statusCode: 500,
+        attributes: {
+          ...sharedAttributes,
+          traceparent: `00-${traceId}-${childIds[12]}-01`,
+          "http.request.method": "POST",
+          "http.route": "/payments/charge",
+          "http.response.status_code": 500,
+        },
+      },
+    ];
+    const traceRow = {
+      id: traceId,
+      projectId: project.id,
+      environment,
+      deploymentTag: SAMPLE_TRACE_TAG,
+      serviceName: "api-gateway",
+      operationName: "POST /api/orders/checkout",
+      endpoint: "POST /api/orders/checkout",
+      durationMs: 980,
+      statusCode: 500,
+      spanCount: spanRows.length,
+      capturedAt: now,
+    };
+    const errorSpanId = childIds[12];
+    const logRow = {
+      id: `sample-log-${nanoid(10)}`,
+      projectId: project.id,
+      environment,
+      timestamp: now,
+      severity: "ERROR",
+      body: "[TREVIX SAMPLE] Downstream payment call returned HTTP 500",
+      traceId,
+      spanId: errorSpanId,
+      attributes: {
+        ...sharedAttributes,
+        "service.name": "orders-service",
+      },
+    };
+    const metricRow = {
+      id: `sample-metric-${nanoid(10)}`,
+      projectId: project.id,
+      environment,
+      metricName: "http.client.duration",
+      value: 420,
+      timestamp: now,
+      traceId,
+      spanId: errorSpanId,
+      attributes: {
+        ...sharedAttributes,
+        "service.name": "orders-service",
+        "http.response.status_code": 500,
+      },
+    };
+
+    if (db) {
+      await db.insert(traces).values(traceRow);
+      await db.insert(spans).values(
+        spanRows.map(({ attributes, ...row }) => ({
+          ...row,
+          attributesJson: JSON.stringify(attributes),
+        }))
+      );
+      await db.insert(telemetryLogs).values({
+        ...logRow,
+        attributesJson: JSON.stringify(logRow.attributes),
+      });
+      await db.insert(telemetryMetrics).values({
+        ...metricRow,
+        attributesJson: JSON.stringify(metricRow.attributes),
+      });
+    } else {
+      memoryStore.traces.unshift(traceRow);
+      memoryStore.spans.unshift(
+        ...spanRows.map(({ attributes, ...row }) => ({ ...row, attributes }))
+      );
+      memoryStore.logs.unshift({ ...logRow, capturedAt: now });
+      memoryStore.metrics.unshift({ ...metricRow, capturedAt: now });
+    }
+  }
+
+  await applyRetention(project.id, environment);
+  clearReadCache();
+  return {
+    accepted: true,
+    sample: true,
+    traceId,
+    projectId: project.id,
+    environment,
+    spans: existingTrace?.spanCount ?? 15,
+    baselineSamples: Math.min(
+      5,
+      baselineRows.length + missingBaselineRows.length
+    ),
+    alertEvaluation: "skipped",
+    webhookDelivery: "not triggered",
+  };
+}
+
 export async function ingestTelemetry(input: {
   apiKeyPrefix: string;
   environment?: string;
@@ -882,6 +1142,14 @@ export async function ingestTelemetry(input: {
   cpu?: number;
   memory?: number;
 }) {
+  if (input.apiKeyPrefix.startsWith("trevix-sample:")) {
+    if (input.environment !== "development")
+      throw new Error("Sample traces are isolated to development");
+    const projectSlug = input.apiKeyPrefix.slice("trevix-sample:".length);
+    if (!projectSlug)
+      throw new Error("Project slug is required for sample data");
+    return loadSampleMultiServiceTrace(projectSlug);
+  }
   const db = await getDb();
   if (!db) {
     const result = ingestMemoryTelemetry(input);
@@ -1828,6 +2096,8 @@ export async function updateAlertRule(input: {
 export type AlertSignal = {
   environment?: string;
   deploymentTag?: string;
+  projectSlug?: string;
+  traceId?: string;
   durationMs?: number;
   nPlusOneCount?: number;
   errorRatePercent?: number;
@@ -1837,6 +2107,23 @@ export type AlertSignal = {
   endpoint?: string;
   evidence?: string;
 };
+
+export function buildTraceDeepLink(
+  projectSlug: string,
+  environment: string,
+  traceId: string,
+  baseUrl =
+    process.env.TREVIX_PUBLIC_URL ??
+    process.env.APP_URL ??
+    process.env.PUBLIC_URL ??
+    "http://127.0.0.1:3000"
+) {
+  const url = new URL("/traces", baseUrl);
+  url.searchParams.set("project", projectSlug);
+  url.searchParams.set("env", environment);
+  url.searchParams.set("trace", traceId);
+  return url.toString();
+}
 
 export async function evaluateAlertRules(
   projectId: number,
@@ -1905,6 +2192,15 @@ export async function evaluateAlertRules(
       threshold: rule.threshold,
       measured,
       endpoint: signal.endpoint ?? "unknown",
+      traceId: signal.traceId,
+      traceUrl:
+        signal.traceId && signal.projectSlug
+          ? buildTraceDeepLink(
+              signal.projectSlug,
+              environment,
+              signal.traceId
+            )
+          : undefined,
       evidence:
         signal.evidence ??
         (shouldTrigger

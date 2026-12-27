@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { getMemoryProjectByApiKey, ingestMemoryOtlpTraces, ingestMemoryTelemetry, listMemoryEndpointMetrics, listMemoryTraces, memoryStore, rotateMemoryProjectApiKey } from "./memoryStore";
+import { hashProjectApiKey } from "./apiKey";
+import {
+  getMemoryProjectByApiKey,
+  ingestMemoryOtlpTraces,
+  ingestMemoryTelemetry,
+  listMemoryEndpointMetrics,
+  listMemoryTraces,
+  memoryStore,
+  rotateMemoryProjectApiKey,
+} from "./memoryStore";
 
 describe("memory backend", () => {
   it("turns live telemetry into bottleneck issues", () => {
@@ -14,8 +23,12 @@ describe("memory backend", () => {
 
     expect(result.accepted).toBe(true);
     expect(memoryStore.issues.length).toBeGreaterThan(before);
-    expect(memoryStore.issues.some(issue => issue.type === "Slow endpoint")).toBe(true);
-    expect(memoryStore.issues.some(issue => issue.type === "Error spike")).toBe(true);
+    expect(
+      memoryStore.issues.some(issue => issue.type === "Slow endpoint")
+    ).toBe(true);
+    expect(memoryStore.issues.some(issue => issue.type === "Error spike")).toBe(
+      true
+    );
   });
 
   it("captures OTLP endpoints and detects repeated database spans", () => {
@@ -34,10 +47,17 @@ describe("memory backend", () => {
     }));
 
     const result = ingestMemoryOtlpTraces("tvx_prod_atlas", {
-      resourceSpans: [{ resource: { attributes: [] }, scopeSpans: [{ spans }] }],
+      resourceSpans: [
+        { resource: { attributes: [] }, scopeSpans: [{ spans }] },
+      ],
     });
 
-    expect(result).toMatchObject({ accepted: true, traces: 1, spans: 12, detectedIssues: 2 });
+    expect(result).toMatchObject({
+      accepted: true,
+      traces: 1,
+      spans: 12,
+      detectedIssues: 2,
+    });
     expect(listMemoryTraces("atlas-api")[0]).toMatchObject({
       operationName: "db.query",
       endpoint: "GET /v1/orders",
@@ -54,7 +74,6 @@ describe("memory backend", () => {
         title: "Batch repeated database calls",
       },
     });
-
   });
 
   it("isolates project API keys and preserves the old key only during rotation overlap", () => {
@@ -69,11 +88,19 @@ describe("memory backend", () => {
     expect(rotated.apiKey).not.toBe("tvx_prod_atlas");
     expect(getMemoryProjectByApiKey("tvx_prod_atlas")?.id).toBe(1);
     expect(getMemoryProjectByApiKey(rotated.apiKey)?.id).toBe(1);
+    expect(
+      memoryStore.apiKeys.some(
+        key => key.keyHash === hashProjectApiKey(rotated.apiKey)
+      )
+    ).toBe(true);
 
     const previousKey = memoryStore.apiKeys.find(
       key => key.projectId === 1 && key.keyPrefix === "tvx_prod_atlas"
     );
     expect(previousKey?.validUntil).toBeInstanceOf(Date);
+    expect(previousKey!.validUntil!.getTime()).toBeGreaterThan(
+      Date.now() + 14 * 60_000
+    );
     if (previousKey) previousKey.validUntil = new Date(Date.now() - 1);
     expect(getMemoryProjectByApiKey("tvx_prod_atlas")).toBeUndefined();
   });
